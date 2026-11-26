@@ -7,14 +7,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import Link from 'next/link'
 import { toast } from 'sonner'
-import { createClient } from '@/lib/supabase/client'
 
 type Bloque = 'casa' | 'local' | 'adelanto'
 type Medio = 'MercadoPago' | 'Efectivo'
 type Gasto = { bloque: Bloque; fila: number; fecha: string; desc: string; monto: number; medio: string }
 type Salida = { id: string; fecha: string; hora: string; monto: number; desc: string }
 
-const EMAIL_SILVINA = 'silvina@estetica.local'
 const BLOQUES: { v: Bloque; l: string }[] = [{ v: 'casa', l: 'Casa' }, { v: 'local', l: 'Local' }, { v: 'adelanto', l: 'Adelanto' }]
 const TZ = 'America/Argentina/Buenos_Aires'
 const hoy = () => new Date().toLocaleDateString('en-CA', { timeZone: TZ })
@@ -28,7 +26,7 @@ function Chips<T extends string>({ opciones, valor, onChange }: { opciones: { v:
     <div className="flex gap-2">
       {opciones.map(o => (
         <button key={o.v} type="button" onClick={() => onChange(o.v)}
-          className={`flex-1 rounded-xl border py-3 text-base font-medium transition ${valor === o.v ? 'border-fuchsia-600 bg-fuchsia-600 text-white' : 'bg-background text-foreground'}`}>
+          className={`min-w-0 flex-1 rounded-xl border px-1 py-3 text-base font-medium transition active:scale-[0.98] ${valor === o.v ? 'border-fuchsia-600 bg-fuchsia-600 text-white' : 'bg-background text-foreground'}`}>
           {o.l}
         </button>
       ))}
@@ -39,7 +37,7 @@ function Chips<T extends string>({ opciones, valor, onChange }: { opciones: { v:
 export default function GastoRapidoPage() {
   const [monto, setMonto] = useState('')
   const [desc, setDesc] = useState('')
-  const [bloque, setBloque] = useState<Bloque>('local')
+  const [bloque, setBloque] = useState<Bloque>('casa')
   const [medio, setMedio] = useState<Medio>('MercadoPago')
   const [fecha, setFecha] = useState(hoy())
   const [guardando, setGuardando] = useState(false)
@@ -50,7 +48,6 @@ export default function GastoRapidoPage() {
   const descRef = useRef<HTMLInputElement>(null)
 
   useEffect(() => {
-    createClient().auth.getUser().then(({ data }) => { if (data.user?.email === EMAIL_SILVINA) setBloque('casa') })
     try { setOcultas(JSON.parse(localStorage.getItem(OCULTAS) || '[]')) } catch { /* sin storage */ }
   }, [])
 
@@ -95,39 +92,45 @@ export default function GastoRapidoPage() {
   const visibles = salidas.filter(s => !ocultas.includes(s.id))
 
   return (
-    <main className="mx-auto max-w-md px-4 pb-16 pt-5">
-      <div className="mb-4 flex items-center justify-between">
+    <main className="mx-auto min-h-dvh w-full max-w-md px-4 pt-[calc(1rem+env(safe-area-inset-top))] pb-[calc(7rem+env(safe-area-inset-bottom))]">
+      <div className="mb-4 flex items-center justify-between gap-3">
         <h1 className="text-xl font-bold text-fuchsia-700">Anotar gasto</h1>
-        <Link href="/caja" className="text-sm text-muted-foreground underline">Ir a la app</Link>
+        <Link href="/caja" className="shrink-0 rounded-lg px-2 py-2 text-sm text-muted-foreground underline">Ir a la app</Link>
       </div>
 
       <div className="space-y-4 rounded-2xl border bg-card p-4 shadow-sm">
         <div>
-          <label className="mb-1 block text-sm text-muted-foreground">Monto</label>
-          <div className="flex items-center rounded-xl border px-3">
+          <label htmlFor="monto" className="mb-1 block text-sm text-muted-foreground">Monto</label>
+          <div className="flex items-center rounded-xl border px-3 focus-within:border-fuchsia-600">
             <span className="text-2xl text-muted-foreground">$</span>
-            <input inputMode="decimal" value={monto} onChange={e => setMonto(e.target.value.replace(/[^\d.,]/g, ''))} placeholder="0"
-              className="w-full bg-transparent px-2 py-3 text-3xl font-semibold outline-none" aria-label="Monto" />
+            <input id="monto" inputMode="decimal" enterKeyHint="next" autoComplete="off" autoFocus value={monto}
+              onChange={e => setMonto(e.target.value.replace(/[^d.,]/g, ''))} placeholder="0"
+              onKeyDown={e => { if (e.key === 'Enter') { e.preventDefault(); descRef.current?.focus() } }}
+              className="w-full min-w-0 bg-transparent px-2 py-3 text-3xl font-semibold outline-none" />
           </div>
         </div>
         <div>
-          <label className="mb-1 block text-sm text-muted-foreground">¿Qué fue?</label>
-          <input ref={descRef} value={desc} onChange={e => setDesc(e.target.value)} placeholder="Ej: supermercado, particular Sofi…" maxLength={120}
-            className="w-full rounded-xl border bg-transparent px-3 py-3 text-lg outline-none" aria-label="Descripción"
+          <label htmlFor="desc" className="mb-1 block text-sm text-muted-foreground">¿Qué fue?</label>
+          <input id="desc" ref={descRef} value={desc} onChange={e => setDesc(e.target.value)} placeholder="Ej: supermercado, particular Sofi…" maxLength={120}
+            enterKeyHint="done" autoCapitalize="sentences" autoComplete="off"
+            className="w-full rounded-xl border bg-transparent px-3 py-3 text-lg outline-none focus:border-fuchsia-600"
             onKeyDown={e => { if (e.key === 'Enter') void anotar() }} />
         </div>
-        <Chips opciones={BLOQUES} valor={bloque} onChange={setBloque} />
-        <Chips opciones={[{ v: 'MercadoPago' as Medio, l: 'Mercado Pago' }, { v: 'Efectivo' as Medio, l: 'Efectivo' }]} valor={medio} onChange={setMedio} />
-        <div className="flex items-center gap-2 text-sm">
-          <span className="text-muted-foreground">Fecha:</span>
-          <button type="button" onClick={() => setFecha(hoy())} className={`rounded-full border px-3 py-1 ${fecha === hoy() ? 'border-fuchsia-600 text-fuchsia-700' : ''}`}>Hoy</button>
-          <button type="button" onClick={() => setFecha(ayer())} className={`rounded-full border px-3 py-1 ${fecha === ayer() ? 'border-fuchsia-600 text-fuchsia-700' : ''}`}>Ayer</button>
-          <input type="date" value={fecha} max={hoy()} onChange={e => e.target.value && setFecha(e.target.value)} className="rounded-md border bg-transparent px-2 py-1" aria-label="Otra fecha" />
+        <div>
+          <span className="mb-1 block text-sm text-muted-foreground">¿De qué es?</span>
+          <Chips opciones={BLOQUES} valor={bloque} onChange={setBloque} />
         </div>
-        <button type="button" onClick={anotar} disabled={guardando}
-          className="w-full rounded-xl bg-fuchsia-600 py-4 text-lg font-semibold text-white disabled:opacity-60">
-          {guardando ? 'Anotando…' : 'Anotar en la planilla'}
-        </button>
+        <div>
+          <span className="mb-1 block text-sm text-muted-foreground">¿Cómo se pagó?</span>
+          <Chips opciones={[{ v: 'MercadoPago' as Medio, l: 'Mercado Pago' }, { v: 'Efectivo' as Medio, l: 'Efectivo' }]} valor={medio} onChange={setMedio} />
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="text-sm text-muted-foreground">Fecha:</span>
+          <button type="button" onClick={() => setFecha(hoy())} className={`rounded-full border px-4 py-2 text-base ${fecha === hoy() ? 'border-fuchsia-600 bg-fuchsia-50 text-fuchsia-700' : ''}`}>Hoy</button>
+          <button type="button" onClick={() => setFecha(ayer())} className={`rounded-full border px-4 py-2 text-base ${fecha === ayer() ? 'border-fuchsia-600 bg-fuchsia-50 text-fuchsia-700' : ''}`}>Ayer</button>
+          <input type="date" value={fecha} max={hoy()} onChange={e => e.target.value && setFecha(e.target.value)}
+            className="min-w-0 flex-1 rounded-lg border bg-transparent px-2 py-2 text-base" aria-label="Otra fecha" />
+        </div>
       </div>
 
       <section className="mt-6">
@@ -136,12 +139,12 @@ export default function GastoRapidoPage() {
           : visibles.length === 0 ? <p className="text-sm text-muted-foreground">✅ Todo anotado (últimos 10 días). Las transferencias por CBU no aparecen acá: esas anotalas igual.</p>
           : <ul className="space-y-2">
             {visibles.map(s => (
-              <li key={s.id} className="flex items-center gap-2 rounded-xl border p-3">
-                <button type="button" onClick={() => usarSalida(s)} className="flex-1 text-left">
+              <li key={s.id} className="flex items-stretch gap-1 rounded-xl border">
+                <button type="button" onClick={() => usarSalida(s)} className="min-w-0 flex-1 p-3 text-left active:bg-muted">
                   <div className="font-semibold">{pesos(s.monto)} <span className="text-sm font-normal text-muted-foreground">· {ddmm(s.fecha)} {s.hora}</span></div>
-                  <div className="text-sm text-muted-foreground">{s.desc || 'Transferencia'} — tocá para anotarla</div>
+                  <div className="break-words text-sm text-muted-foreground">{s.desc || 'Transferencia'} — tocá para anotarla</div>
                 </button>
-                <button type="button" onClick={() => ocultar(s.id)} className="text-xs text-muted-foreground underline" title="Pago de comisión, pase a la reserva, etc.">No es gasto</button>
+                <button type="button" onClick={() => ocultar(s.id)} className="shrink-0 border-l px-3 text-xs text-muted-foreground active:bg-muted" title="Pago de comisión, pase a la reserva, etc.">No es<br />gasto</button>
               </li>
             ))}
           </ul>}
@@ -151,14 +154,22 @@ export default function GastoRapidoPage() {
         <h2 className="mb-2 text-base font-semibold">Últimos anotados</h2>
         <ul className="divide-y rounded-xl border text-sm">
           {ultimos.map(g => (
-            <li key={g.bloque + g.fila} className="flex justify-between gap-2 px-3 py-2">
-              <span>{ddmm(g.fecha)} · {g.desc} <span className="text-muted-foreground">({BLOQUES.find(b => b.v === g.bloque)?.l}, {g.medio || 's/medio'})</span></span>
-              <span className="font-medium">{pesos(g.monto)}</span>
+            <li key={g.bloque + g.fila} className="flex items-start justify-between gap-3 px-3 py-2">
+              <span className="min-w-0 break-words">{ddmm(g.fecha)} · {g.desc} <span className="text-muted-foreground">({BLOQUES.find(b => b.v === g.bloque)?.l}, {g.medio || 's/medio'})</span></span>
+              <span className="shrink-0 font-medium">{pesos(g.monto)}</span>
             </li>
           ))}
           {!cargando && ultimos.length === 0 && <li className="px-3 py-2 text-muted-foreground">Sin datos</li>}
         </ul>
       </section>
+
+      {/* Botón fijo abajo: queda a mano con el pulgar y sobre el teclado */}
+      <div className="fixed inset-x-0 bottom-0 z-10 border-t bg-background/95 px-4 pt-3 pb-[calc(0.75rem+env(safe-area-inset-bottom))] backdrop-blur">
+        <button type="button" onClick={anotar} disabled={guardando}
+          className="mx-auto block w-full max-w-md rounded-xl bg-fuchsia-600 py-4 text-lg font-semibold text-white active:bg-fuchsia-700 disabled:opacity-60">
+          {guardando ? 'Anotando…' : monto ? `Anotar ${pesos(Number(monto.replace(/./g, '').replace(',', '.')) || 0)}` : 'Anotar en la planilla'}
+        </button>
+      </div>
     </main>
   )
 }
