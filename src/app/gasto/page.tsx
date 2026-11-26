@@ -104,7 +104,7 @@ export default function GastoRapidoPage() {
           <div className="flex items-center rounded-xl border px-3 focus-within:border-fuchsia-600">
             <span className="text-2xl text-muted-foreground">$</span>
             <input id="monto" inputMode="decimal" enterKeyHint="next" autoComplete="off" autoFocus value={monto}
-              onChange={e => setMonto(e.target.value.replace(/[^d.,]/g, ''))} placeholder="0"
+              onChange={e => setMonto(e.target.value.replace(/[^\d.,]/g, ''))} placeholder="0"
               onKeyDown={e => { if (e.key === 'Enter') { e.preventDefault(); descRef.current?.focus() } }}
               className="w-full min-w-0 bg-transparent px-2 py-3 text-3xl font-semibold outline-none" />
           </div>
@@ -167,7 +167,7 @@ export default function GastoRapidoPage() {
       <div className="fixed inset-x-0 bottom-0 z-10 border-t bg-background/95 px-4 pt-3 pb-[calc(0.75rem+env(safe-area-inset-bottom))] backdrop-blur">
         <button type="button" onClick={anotar} disabled={guardando}
           className="mx-auto block w-full max-w-md rounded-xl bg-fuchsia-600 py-4 text-lg font-semibold text-white active:bg-fuchsia-700 disabled:opacity-60">
-          {guardando ? 'Anotando…' : monto ? `Anotar ${pesos(Number(monto.replace(/./g, '').replace(',', '.')) || 0)}` : 'Anotar en la planilla'}
+          {guardando ? 'Anotando…' : monto ? `Anotar ${pesos(Number(monto.replace(/\./g, '').replace(',', '.')) || 0)}` : 'Anotar en la planilla'}
         </button>
       </div>
     </main>
