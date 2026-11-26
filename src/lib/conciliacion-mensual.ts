@@ -200,7 +200,8 @@ export async function conciliar(sb: SupabaseClient, mes: string, hasta: string) 
 
   const rc = await hoja(`'Resumen caja diaria'!A:D`)
   let resumenMP = 0, resumenEf = 0
-  for (let i = 1; i < rc.f.length; i++) { const fe = fecha(rc.f[i]?.[0]); if (!EN(fe)) continue; resumenEf += num(rc.u[i]?.[1]) || 0; resumenMP += num(rc.u[i]?.[2]) || 0 }
+  for (let i = 1; i < rc.f.length; i++) { const fe = fecha(rc.f[i]?.[0]); if (!fe || !fe.startsWith(mes)) continue; // todo el mes: la fila de comisiones MP va con fecha de fin de mes
+    resumenEf += num(rc.u[i]?.[1]) || 0; resumenMP += num(rc.u[i]?.[2]) || 0 }
 
   // 3. Cruces
   const vMP = ventas.filter(v => esMP(v) && v.entrada > 0)
@@ -398,7 +399,7 @@ export function armarInforme(r: R): { asunto: string; html: string; cantAlertas:
     ...(r.mp.pagosLiq.length ? [['Pagos de la liquidación del mes anterior', r.mp.pagosLiq.map(x => `${ddmm(x.dia)} ${esc(x.prof)} ${$(x.monto)}`).join('<br>')]] : []),
   ], [1])}
   <h3 style="font-size:14px;margin:14px 0 2px;">Caja de Mercado Pago: lo que debería mostrar la app</h3>
-  <p style="margin:0;color:#6b7280;font-size:12px;">Partiendo de lo anotado en la planilla. Compará el resultado con el disponible de la app: si coincide (±$10.000), está todo anotado.</p>
+  <p style="margin:0;color:#6b7280;font-size:12px;">Partiendo de lo anotado en la planilla. Compará el resultado con el disponible de la app: si coincide (±$10.000), está todo anotado. Ojo: la API a veces no muestra lo que se pasa a la reserva; si la app da menos, revisá esos pases.</p>
   ${tabla(['Concepto', 'Monto'], [
     ['Saldo inicial MP (PARAMETROS del RESUMEN ANUAL)', $(r.mp.caja.saldoInicial)],
     ['+ Movimiento MP del mes según la planilla (ventas − gastos)', $(r.mp.caja.planilla)],
