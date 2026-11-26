@@ -83,7 +83,7 @@ export default function GastoRapidoPage() {
       const j = await r.json()
       if (!r.ok) throw new Error(j.error)
       toast.success(`Anotado: ${desc.trim()} ${pesos(m)} (${BLOQUES.find(b => b.v === bloque)?.l}, fila ${j.fila})`)
-      setMonto(''); setDesc(''); setFecha(hoy())
+      setMonto(''); setDesc(''); setFecha(hoy()); setBloque('casa'); setMedio('MercadoPago') // vuelve a lo predeterminado
       void cargar()
     } catch (e) { toast.error('No se anotó: ' + (e as Error).message) }
     setGuardando(false)
