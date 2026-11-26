@@ -15,6 +15,7 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { GoogleAuth } from 'google-auth-library'
 import { tramosDelDia, COLUMNAS_ESPECIALES, type HorarioEspecial, type HorarioSemanal } from './horarios'
+import { revisarPlanillas, type Lector } from './conciliacion-planillas'
 
 export const AGENDA_ID = '1ope2NNzKTwp43CT8p5dW4MXGD4KUPZVBXJnwfnBTYt4'
 const MESES = ['enero', 'febrero', 'marzo', 'abril', 'mayo', 'junio', 'julio', 'agosto', 'septiembre', 'octubre', 'noviembre', 'diciembre']
@@ -98,8 +99,10 @@ export async function conciliar(sb: SupabaseClient, mes: string, hasta: string) 
     if (p.id) vistos.set(p.id, p)
   }
   const aprob = [...vistos.values()].filter(p => p.status === 'approved' && EN(diaAR(p.date_approved || p.date_created)))
-  const esReserva = (p: any) => String(p.external_reference || '').startsWith('POTS_')
-  const reserva = aprob.filter(esReserva).map(p => ({ dia: diaAR(p.date_approved), hora: horaAR(p.date_approved), monto: p.transaction_amount, sentido: p.collector_id === me.id ? 'entra a la cuenta' : 'va a la reserva' }))
+  // Movimientos con la reserva: Martín deja la cuenta en $0 a fin de mes pasando todo a la reserva y
+  // rescata de ahí lo que necesita (aparecen como partition_transfer desde silvisole, o POTS_).
+  const esReserva = (p: any) => String(p.external_reference || '').startsWith('POTS_') || p.operation_type === 'partition_transfer'
+  const reserva = aprob.filter(esReserva).map(p => ({ dia: diaAR(p.date_approved || p.date_created), hora: horaAR(p.date_approved || p.date_created), monto: p.transaction_amount, entra: p.collector_id === me.id, sentido: p.collector_id === me.id ? 'sale de la reserva a la cuenta' : 'va a la reserva' }))
   const movs = aprob.filter(p => !esReserva(p)).map(p => {
     const propio = p.collector_id === me.id
     const pagado = p.transaction_details?.total_paid_amount ?? p.transaction_amount
@@ -118,11 +121,26 @@ export async function conciliar(sb: SupabaseClient, mes: string, hasta: string) 
   // 2. Planilla
   const auth = new GoogleAuth({ credentials: { client_email: process.env.GOOGLE_CLIENT_EMAIL, private_key: process.env.GOOGLE_PRIVATE_KEY?.replace(/\\n/g, '\n') }, scopes: ['https://www.googleapis.com/auth/spreadsheets.readonly'] })
   const tk = (await (await auth.getClient()).getAccessToken()).token
-  const leer = async (rango: string, render: string): Promise<any[][]> => {
-    const r = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${AGENDA_ID}/values/${encodeURIComponent(rango)}?valueRenderOption=${render}&dateTimeRenderOption=FORMATTED_STRING`, { headers: { Authorization: 'Bearer ' + tk } })
-    if (!r.ok) throw new Error(`Sheets ${r.status} leyendo ${rango}`)
-    return (await r.json()).values || []
+  const SH = 'https://sheets.googleapis.com/v4/spreadsheets/'
+  const pedir = async (url: string, que: string) => {
+    const r = await fetch(url, { headers: { Authorization: 'Bearer ' + tk } })
+    if (!r.ok) throw new Error(`Sheets ${r.status} leyendo ${que}`)
+    return r.json()
   }
+  const L: Lector = {
+    rango: async (id, rango, render, fechasSerial) => (await pedir(`${SH}${id}/values/${encodeURIComponent(rango)}?valueRenderOption=${render}&dateTimeRenderOption=${fechasSerial ? 'SERIAL_NUMBER' : 'FORMATTED_STRING'}`, rango)).values || [],
+    varios: async (id, rangos, render) => {
+      const out: any[][][] = []
+      for (let i = 0; i < rangos.length; i += 20) {
+        const qs = rangos.slice(i, i + 20).map(r => 'ranges=' + encodeURIComponent(r)).join('&')
+        const j = await pedir(`${SH}${id}/values:batchGet?${qs}&valueRenderOption=${render}&dateTimeRenderOption=FORMATTED_STRING`, rangos.slice(i, i + 20).join(', '))
+        for (const v of j.valueRanges || []) out.push(v.values || [])
+      }
+      return out
+    },
+    pestanias: async id => ((await pedir(`${SH}${id}?fields=sheets.properties.title`, id)).sheets || []).map((s: any) => s.properties.title),
+  }
+  const leer = (rango: string, render: string) => L.rango(AGENDA_ID, rango, render as 'FORMULA')
   const hoja = async (rango: string) => { const [f, u] = await Promise.all([leer(rango, 'FORMATTED_VALUE'), leer(rango, 'UNFORMATTED_VALUE')]); return { f, u } }
 
   const ventas: any[] = [], saltosFecha: any[] = [], dMayorQueE: any[] = [], textoNoNumero: any[] = []
@@ -140,7 +158,8 @@ export async function conciliar(sb: SupabaseClient, mes: string, hasta: string) 
       const cliente = String(r[1] || '').trim(), entrada = num(ru[4])
       if (!cliente && !entrada) continue
       const d = num(ru[3])
-      if (d != null && d > (entrada ?? 0)) dMayorQueE.push({ hoja: tab, fila: i + 1, fecha: cur, cliente, servicio: String(r[2] || '').trim(), d, e: entrada })
+      // Lista > cobrado es válido si es un descuento (hasta 20%); se marca si cobró mucho menos o nada
+      if (d != null && d > (entrada ?? 0) && !(entrada && entrada / d >= 0.8)) dMayorQueE.push({ hoja: tab, fila: i + 1, fecha: cur, cliente, servicio: String(r[2] || '').trim(), d, e: entrada })
       for (const c of [3, 4, 8]) if (ru[c] != null && !/^s*-?s*$/.test(String(ru[c])) && typeof ru[c] !== 'number') textoNoNumero.push({ hoja: tab, fila: i + 1, valor: ru[c], desc: `${cliente} · columna ${'ABCDEFGHI'[c]}` })
       ventas.push({ hoja: tab, fila: i + 1, fecha: cur, cliente, servicio: String(r[2] || '').trim(), base: d, entrada, medio: String(r[5] || '').trim(), prof: String(r[6] || '').trim(), pct: pct(ru[7]), comision: num(ru[8]) })
     }
@@ -155,7 +174,8 @@ export async function conciliar(sb: SupabaseClient, mes: string, hasta: string) 
       const mo = num(ru[cM]); if (!mo) continue
       const fe = fecha(r[cF])
       if (!fe) { if (String(r[cD] || '').trim()) gastos.push({ bloque, fila: i + 1, fecha: null, desc: String(r[cD]).trim(), monto: mo, medio: String(r[cMed] || '').trim(), sinFecha: true }); continue }
-      if (!EN(fe)) continue
+      // la fila "Comisiones MP" se anota con fecha de fin de mes: se toma aunque sea posterior al corte
+      if (!EN(fe) && !(fe.startsWith(mes) && /comisi/i.test(String(r[cD] || '')))) continue
       if (typeof ru[cM] !== 'number' && !/^s*-?s*$/.test(String(ru[cM]))) textoNoNumero.push({ hoja: 'Gastos ' + bloque, fila: i + 1, valor: ru[cM], desc: String(r[cD] || '').trim() })
       gastos.push({ bloque, fila: i + 1, fecha: fe, desc: String(r[cD] || '').trim(), monto: mo, medio: String(r[cMed] || '').trim() })
     }
@@ -164,14 +184,19 @@ export async function conciliar(sb: SupabaseClient, mes: string, hasta: string) 
   const gastosMes = gastos.filter(x => !x.sinFecha)
 
   const nombreMes = MESES[+mes.slice(5) - 1]
-  const liq = await hoja(`'Liquidacion mensual'!A1:I200`)
-  const liqMes: any[] = []
-  const iMes = liq.f.findIndex(r => norm(r?.[0]) === nombreMes)
-  for (let i = Math.max(0, iMes); iMes >= 0 && i < Math.min(iMes + 10, liq.f.length); i++) {
-    const r = liq.f[i] || [], ru = liq.u[i] || []
-    if (i > iMes && r[0] && norm(r[0]) !== nombreMes) break
-    if (r[1] && !/profesional/i.test(r[1])) liqMes.push({ fila: i + 1, prof: String(r[1]).trim(), ventas: num(ru[2]), comisiones: num(ru[3]), adelanto: num(ru[5]), falta: num(ru[7]) })
+  const liq = await hoja(`'Liquidacion mensual'!A1:I600`)
+  const bloqueLiq = (nombre: string) => {
+    const out: any[] = []
+    const iMes = liq.f.findIndex(r => norm(r?.[0]) === nombre)
+    for (let i = Math.max(0, iMes); iMes >= 0 && i < Math.min(iMes + 10, liq.f.length); i++) {
+      const r = liq.f[i] || [], ru = liq.u[i] || []
+      if (i > iMes && r[0] && norm(r[0]) !== nombre) break
+      if (r[1] && !/profesional/i.test(r[1])) out.push({ fila: i + 1, prof: String(r[1]).trim(), ventas: num(ru[2]), comisiones: num(ru[3]), adelanto: num(ru[5]), falta: num(ru[7]) })
+    }
+    return out
   }
+  const liqMes = bloqueLiq(nombreMes)
+  const liqAnt = bloqueLiq(MESES[+ant.slice(5) - 1])
 
   const rc = await hoja(`'Resumen caja diaria'!A:D`)
   let resumenMP = 0, resumenEf = 0
@@ -214,8 +239,17 @@ export async function conciliar(sb: SupabaseClient, mes: string, hasta: string) 
       if (Math.abs(gastosMes[a].monto + gastosMes[b].monto - e.monto) < 1 && dias(gastosMes[a].fecha, e.dia) <= 3 && dias(gastosMes[b].fecha, e.dia) <= 3) { e.gasto = [gastosMes[a], gastosMes[b]]; usadoG.add(a); usadoG.add(b); break }
     }
   }
-  const egresosSinGasto = egresos.filter(e => !e.gasto)
-  const gastosMPSinEgreso = gastosMes.filter((x, k) => !usadoG.has(k) && /mercado/i.test(x.medio))
+  // Salidas que son el pago de la liquidación del mes anterior (no van en Gastos)
+  const pagosLiq: any[] = []
+  const usadaL = new Set<number>()
+  for (const e of egresos.filter(x => !x.gasto)) {
+    const k = liqAnt.findIndex((l, i) => !usadaL.has(i) && [l.falta, l.comisiones].some(m => m != null && Math.abs(m - e.monto) < 1))
+    if (k >= 0) { usadaL.add(k); e.liq = liqAnt[k].prof; pagosLiq.push({ ...e, prof: liqAnt[k].prof }) }
+  }
+  const egresosSinGasto = egresos.filter(e => !e.gasto && !e.liq)
+  const esComisionMP = (x: any) => /comisi/i.test(x.desc) && /\b(mp|mercado)/i.test(x.desc)
+  const gastosMPSinEgreso = gastosMes.filter((x, k) => !usadoG.has(k) && /mercado/i.test(x.medio) && !esComisionMP(x))
+  const comisionMPAnotada = gastosMes.filter(esComisionMP).reduce((s, x) => s + x.monto, 0)
 
   const comMal: any[] = [], comFalta: any[] = []
   for (const v of ventas) {
@@ -256,6 +290,24 @@ export async function conciliar(sb: SupabaseClient, mes: string, hasta: string) 
   const gastosPorBloque: Record<string, number> = {}
   for (const x of gastosMes) gastosPorBloque[x.bloque] = (gastosPorBloque[x.bloque] || 0) + x.monto
 
+  // 4. Las 3 planillas: errores, bloques desactualizados y contabilidad (RESUMEN ANUAL)
+  const planillas = await revisarPlanillas(L, { mes, hasta, ventas, porProf, gastosLocal: gastosPorBloque.LOCAL || 0 })
+
+  // 5. Caja de Mercado Pago: lo que debería mostrar la app partiendo de lo anotado
+  const comisionMP = -suma(movs, m => m.fee)
+  const rescates = suma(reserva.filter(x => x.entra), x => x.monto), aReserva = suma(reserva.filter(x => !x.entra), x => x.monto)
+  const cajaMP = {
+    saldoInicial: planillas.saldoInicialMP ?? 0,
+    planilla: resumenMP,
+    rescates, aReserva,
+    pagosLiq: suma(pagosLiq, e => e.monto),
+    comisionNoAnotada: comisionMP - comisionMPAnotada,
+    cobrosSinVenta: suma(cobrosSinVenta, c => c.bruto),
+    egresosSinGasto: suma(egresosSinGasto, e => e.monto),
+    esperado: 0,
+  }
+  cajaMP.esperado = cajaMP.saldoInicial + cajaMP.planilla + rescates - aReserva - cajaMP.pagosLiq - cajaMP.comisionNoAnotada + cajaMP.cobrosSinVenta - cajaMP.egresosSinGasto
+
   return {
     mes, hasta, nombreMes,
     totales: {
@@ -265,10 +317,10 @@ export async function conciliar(sb: SupabaseClient, mes: string, hasta: string) 
     },
     mp: {
       cobros: cobros.length, totCobros: suma(cobros, c => c.bruto), egresos: egresos.length, totEgresos: suma(egresos, e => e.monto),
-      comisionMP: -suma(movs, m => m.fee), reserva,
+      comisionMP, comisionMPAnotada, reserva, pagosLiq, caja: cajaMP,
       ventasMPPlanilla: suma(vMP, v => v.entrada), gastosMPPlanilla: suma(gastosMes.filter(x => /mercado/i.test(x.medio)), x => x.monto),
     },
-    porProf, liqMes, liqControl, adelantos,
+    porProf, liqMes, liqControl, adelantos, planillas,
     alertas: { cobrosSinVenta, ventasMPSinCobro, egresosSinGasto, gastosMPSinEgreso, comMal, comFalta, pctRaros, duplicadas, enDosHojas, medioRaro, sinEntrada, montosRaros, dMayorQueE, saltosFecha, gastosSinFecha, textoNoNumero },
   }
 }
@@ -287,15 +339,21 @@ export function armarInforme(r: R): { asunto: string; html: string; cantAlertas:
   const a = r.alertas
   const mesTit = r.nombreMes.charAt(0).toUpperCase() + r.nombreMes.slice(1)
   const variacion = r.totales.mesAnterior ? (r.totales.ventas / r.totales.mesAnterior - 1) * 100 : null
+  const pl = r.planillas
   const bloques = [
+    alerta('Errores en las planillas', 'Celdas que muestran un error en cualquier pestaña de las 3 planillas (las copias por IMPORTRANGE no se cuentan: el error está en el original).', ['Planilla', 'Pestaña', 'Error', 'Celdas'],
+      pl.errores.map(e => [e.planilla, esc(e.hoja), e.valor, e.celdas.join(', ') + (e.total > e.celdas.length ? ` y ${e.total - e.celdas.length} más` : '')])),
+    alerta('Planillas desactualizadas o con fórmulas mal armadas', '', ['Planilla', 'Pestaña', 'Dónde', 'Problema'], pl.problemas.map(p => [p.planilla, esc(p.hoja), p.donde, esc(p.problema)])),
+    alerta('Comisión de Mercado Pago sin anotar', 'Lo que cobró MP de comisión según la API contra la fila "Comisiones MP" de Gastos.', ['Según MP', 'Anotada', 'Diferencia'],
+      Math.abs(r.mp.comisionMP - r.mp.comisionMPAnotada) > 500 ? [[$(r.mp.comisionMP), $(r.mp.comisionMPAnotada), $(r.mp.comisionMP - r.mp.comisionMPAnotada)]] : [], [0, 1, 2]),
     alerta('Liquidación mensual: profesionales que faltan o no coinciden', 'Comparado contra la suma de sus filas en KW + SSR.', ['Profesional', 'Ventas filas', 'Ventas liq.', 'Comisión filas', 'Comisión liq.'],
       r.liqControl.filter(p => p.falta || Math.abs((p.liqVentas ?? 0) - p.ventas) > 1 || Math.abs((p.liqComision ?? 0) - p.comision) > 1).map(p => [esc(p.nombre) + (p.falta ? ' <b>(no está)</b>' : ''), $(p.ventas), $(p.liqVentas), $(p.comision), $(p.liqComision)]), [1, 2, 3, 4]),
     alerta('Valores que no suman (texto o error de fórmula)', 'Un número con coma decimal queda como texto (en esta planilla el decimal es punto); #VALUE! suele ser una celda con texto donde va un número.', ['Hoja', 'Fila', 'Valor', 'Detalle'], a.textoNoNumero.map(x => [x.hoja, x.fila, esc(x.valor), esc(x.desc || '')])),
     alerta('Cobros de Mercado Pago sin venta en la planilla', '', ['Día', 'Hora', 'Monto', 'Canal', 'Pagador', 'Pista'], a.cobrosSinVenta.map(c => [ddmm(c.dia), c.hora, $(c.bruto), c.canal, esc(c.pagador), esc(c.pista)]), [2]),
     alerta('Ventas anotadas como Mercado Pago sin cobro', '', ['Hoja', 'Fila', 'Día', 'Clienta', 'Monto'], a.ventasMPSinCobro.map(v => [v.hoja, v.fila, ddmm(v.fecha), esc(v.cliente), $(v.entrada)]), [4]),
-    alerta('Salidas de Mercado Pago sin gasto anotado', 'Ojo: pagos de comisiones/sueldos y salidas compensadas con la reserva no van en Gastos.', ['Día', 'Monto', 'Descripción', 'Tipo'], a.egresosSinGasto.map(e => [ddmm(e.dia), $(e.monto), esc(e.desc), e.tipoOp]), [1]),
+    alerta('Salidas de Mercado Pago sin gasto anotado', 'Ya se descontaron los pagos de la liquidación del mes anterior y los movimientos con la reserva. Lo que queda falta anotarlo en Gastos.', ['Día', 'Monto', 'Descripción', 'Tipo'], a.egresosSinGasto.map(e => [ddmm(e.dia), $(e.monto), esc(e.desc), e.tipoOp]), [1]),
     alerta('Gastos anotados como Mercado Pago que la API no muestra', 'Normal si salieron por CBU/CVU (la API no las ve): confirmar en la app de MP.', ['Bloque', 'Fila', 'Día', 'Descripción', 'Monto'], a.gastosMPSinEgreso.map(x => [x.bloque, x.fila, ddmm(x.fecha), esc(x.desc), $(x.monto)]), [4]),
-    alerta('Base (D) mayor que lo cobrado (E)', 'Regla: D nunca puede superar a E.', ['Hoja', 'Fila', 'Día', 'Clienta', 'Servicio', 'D', 'E'], a.dMayorQueE.map(x => [x.hoja, x.fila, ddmm(x.fecha), esc(x.cliente), esc(x.servicio), $(x.d), $(x.e)]), [5, 6]),
+    alerta('Base (D) mayor que lo cobrado (E)', 'Los descuentos de hasta 20% sobre lista no se marcan (son válidos). Estos cobraron mucho menos o nada.', ['Hoja', 'Fila', 'Día', 'Clienta', 'Servicio', 'D', 'E'], a.dMayorQueE.map(x => [x.hoja, x.fila, ddmm(x.fecha), esc(x.cliente), esc(x.servicio), $(x.d), $(x.e)]), [5, 6]),
     alerta('Comisión mal calculada', '', ['Hoja', 'Fila', 'Día', 'Clienta', 'Prof.', '%', 'Comisión', 'Esperada'], a.comMal.map(v => [v.hoja, v.fila, ddmm(v.fecha), esc(v.cliente), esc(v.prof), Math.round(v.pct * 100) + '%', $(v.comision), $(v.esperado)]), [6, 7]),
     alerta('Comisión incompleta', '', ['Hoja', 'Fila', 'Día', 'Clienta', 'Problema'], a.comFalta.map(v => [v.hoja, v.fila, ddmm(v.fecha), esc(v.cliente), v.problema])),
     alerta('Porcentaje distinto al habitual', 'Puede ser a propósito (días especiales).', ['Hoja', 'Fila', 'Día', 'Clienta', 'Prof.', '%', 'Habitual'], a.pctRaros.map(v => [v.hoja, v.fila, ddmm(v.fecha), esc(v.cliente), esc(v.prof), Math.round(v.pct * 100) + '%', v.habitual + '%'])),
@@ -311,7 +369,7 @@ export function armarInforme(r: R): { asunto: string; html: string; cantAlertas:
 
   const html = `<div style="font-family:Arial,sans-serif;max-width:760px;margin:0 auto;color:#111;">
   <h1 style="color:#a21caf;font-size:21px;margin:0 0 4px;">Conciliación ${mesTit} ${r.mes.slice(0, 4)} — Ka Wirth Villa Ballester</h1>
-  <p style="color:#6b7280;margin:0 0 12px;font-size:13px;">Del 01/${r.mes.slice(5)} al ${ddmm(r.hasta)} (último día operativo según el calendario). Solo lectura: no se modificó la planilla.</p>
+  <p style="color:#6b7280;margin:0 0 12px;font-size:13px;">Del 01/${r.mes.slice(5)} al ${ddmm(r.hasta)} (último día operativo según el calendario). Revisa Nueva Agenda, PLANILLAS BALLESTER y RESUMEN ANUAL contra Mercado Pago. Solo lectura: no se modificó ninguna planilla.</p>
   <p style="font-size:15px;margin:0 0 6px;"><b>${cantAlertas === 0 ? '✅ Sin diferencias para revisar.' : `⚠️ ${cantAlertas} tema${cantAlertas === 1 ? '' : 's'} para revisar (abajo).`}</b></p>
   ${h2('Resumen del mes')}
   ${tabla(['Concepto', 'Monto'], [
@@ -337,7 +395,21 @@ export function armarInforme(r: R): { asunto: string; html: string; cantAlertas:
     ['Comisión de MP (aprox., API)', $(r.mp.comisionMP)],
     ['Ventas anotadas como MP en la planilla', $(r.mp.ventasMPPlanilla)], ['Gastos anotados como MP en la planilla', $(r.mp.gastosMPPlanilla)],
     ...(r.mp.reserva.length ? [[`Movimientos con la reserva (${r.mp.reserva.length})`, r.mp.reserva.map(x => `${ddmm(x.dia)} ${$(x.monto)} ${x.sentido}`).join('<br>')]] : []),
+    ...(r.mp.pagosLiq.length ? [['Pagos de la liquidación del mes anterior', r.mp.pagosLiq.map(x => `${ddmm(x.dia)} ${esc(x.prof)} ${$(x.monto)}`).join('<br>')]] : []),
   ], [1])}
+  <h3 style="font-size:14px;margin:14px 0 2px;">Caja de Mercado Pago: lo que debería mostrar la app</h3>
+  <p style="margin:0;color:#6b7280;font-size:12px;">Partiendo de lo anotado en la planilla. Compará el resultado con el disponible de la app: si coincide (±$10.000), está todo anotado.</p>
+  ${tabla(['Concepto', 'Monto'], [
+    ['Saldo inicial MP (PARAMETROS del RESUMEN ANUAL)', $(r.mp.caja.saldoInicial)],
+    ['+ Movimiento MP del mes según la planilla (ventas − gastos)', $(r.mp.caja.planilla)],
+    ['+ Rescates de la reserva', $(r.mp.caja.rescates)], ['− Pasado a la reserva', $(-r.mp.caja.aReserva)],
+    ['− Pagos de la liquidación del mes anterior', $(-r.mp.caja.pagosLiq)],
+    ['− Comisión de MP sin anotar', $(-r.mp.caja.comisionNoAnotada)],
+    ['+ Cobros sin venta anotada', $(r.mp.caja.cobrosSinVenta)], ['− Salidas sin gasto anotado', $(-r.mp.caja.egresosSinGasto)],
+    ['<b>Disponible esperado en la app</b>', `<b>${$(r.mp.caja.esperado)}</b>`],
+  ], [1])}
+  ${h2('Contabilidad (RESUMEN ANUAL) contra la agenda')}
+  ${tabla(['Concepto', 'RESUMEN ANUAL', 'Agenda', ''], pl.contab.map(c => [c.concepto, $(c.resumen), $(c.agenda), c.resumen != null && Math.abs(c.resumen - c.agenda) > 1 ? '⚠️' : '✅']), [1, 2])}
   ${cantAlertas ? h2('Para revisar') + bloques.join('') : ''}
   <p style="color:#9ca3af;font-size:11px;margin-top:28px;border-top:1px solid #f3e8ff;padding-top:10px;">
   Generado automáticamente por la app el ${new Date().toLocaleString('es-AR', { timeZone: TZ, hourCycle: 'h23' })}.
