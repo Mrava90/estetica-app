@@ -196,6 +196,12 @@ export async function preguntar(historial: Mensaje[], origen: string): Promise<{
     let r: Response
     try {
       r = await pedir(usarThinkingBajo)
+      // Plan gratuito: a veces responde 503 "high demand". Reintentar un par de veces antes de rendirse.
+      for (let k = 0; (r.status === 503 || r.status === 500) && k < 3; k++) {
+        await new Promise(res => setTimeout(res, 1500 * (k + 1)))
+        r = await pedir(usarThinkingBajo)
+      }
+      if (r.status === 503 || r.status === 500) throw new Error('Gemini (plan gratuito) está saturado en este momento. Probá de nuevo en un minuto.')
       if (r.status === 400 && usarThinkingBajo) {
         const txt = await r.text()
         if (/thinking/i.test(txt)) { usarThinkingBajo = false; r = await pedir(false) } // el modelo no acepta el ajuste: seguir sin él
