@@ -14,6 +14,7 @@ import { createAdminClient } from '@/lib/supabase/admin'
 import { traerPagos } from '@/lib/mercadopago'
 import { consultaSenasPendientes, SENA_MONTO } from '@/lib/senas'
 import { GoogleAuth } from 'google-auth-library'
+import { MANUAL } from '@/lib/asistente-manual'
 
 const TZ = 'America/Argentina/Buenos_Aires'
 const MODELO = process.env.GEMINI_MODEL || 'gemini-3.8-flash' // el 2.5 ya no se habilita a cuentas nuevas (27/11/2026)
@@ -146,6 +147,17 @@ async function ventasPlanilla(p: Params) {
   return { desde, hasta, servicios: filas.length, total: filas.reduce((s, f) => s + f.cobrado, 0), por_medio: porMedio, detalle: filtro || filas.length <= 40 ? filas : 'Son muchas filas: pedí con nombre de clienta para ver el detalle' }
 }
 
+/** Busca en el manual de uso las secciones que mejor coinciden con el tema (para "¿cómo hago…?"). */
+function consultarManual(p: Params) {
+  const sinRefs = (b: string) => b.replace(/<!--[\s\S]*?-->/g, '').trim()
+  const secciones = MANUAL.split(/\n(?=### )/).map(b => b.trim()).filter(b => b.startsWith('### '))
+  const palabras = norm(p.tema).replace(/[^a-z0-9ñ ]/g, ' ').split(/\s+/).filter(w => w.length > 2)
+  const puntaje = (b: string) => { const t = norm(b), tit = norm(b.split('\n')[0]); return palabras.reduce((s, w) => s + (tit.includes(w) ? 3 : 0) + (t.includes(w) ? 1 : 0), 0) }
+  const mejores = secciones.map(b => ({ b, n: puntaje(b) })).filter(x => x.n > 0).sort((a, b) => b.n - a.n).slice(0, 3).map(x => sinRefs(x.b))
+  const bloqueNo = MANUAL.split(/\n(?=## )/).find(b => /^## No disponible/i.test(b.trim()))
+  return { secciones: mejores.length ? mejores : 'No encontré ese tema en el manual', temas: secciones.map(b => b.split('\n')[0].replace(/^### /, '')), no_disponible: bloqueNo ? sinRefs(bloqueNo) : '' }
+}
+
 // ── definición para Gemini ───────────────────────────────
 const S = (description: string) => ({ type: 'STRING', description })
 const N = (description: string) => ({ type: 'NUMBER', description })
@@ -158,6 +170,7 @@ const HERRAMIENTAS = [
   { name: 'cobros_mercadopago', description: 'Cobros que entraron a Mercado Pago en un rango de días. Sirve para saber si entró una seña o un pago (se busca por monto, día y hora).', parameters: obj({ desde: S('YYYY-MM-DD'), hasta: S('YYYY-MM-DD'), monto: N('Opcional: monto exacto a buscar') }) },
   { name: 'ventas_planilla', description: 'Ventas cargadas en la planilla (KW + SSR) en un rango de días: total, por medio de pago y detalle. Opcional filtrar por clienta.', parameters: obj({ desde: S('YYYY-MM-DD'), hasta: S('YYYY-MM-DD'), clienta: S('Opcional') }) },
   { name: 'servicios_precios', description: 'Lista de servicios activos con duración y precios (efectivo y lista/Mercado Pago).', parameters: obj({}) },
+  { name: 'consultar_manual', description: 'Manual de uso de la app (calendario y Caja Diaria): cómo crear, editar, mover, cancelar o cobrar un turno, señas, bloqueos, movimientos de caja, etc. Usalo para toda pregunta de "cómo hago…" o "dónde está…".', parameters: obj({ tema: S('Qué quiere hacer, en pocas palabras (ej: "cancelar turno", "anotar gasto en caja")') }, ['tema']) },
   { name: 'proponer_gasto', description: 'Prepara un gasto del LOCAL o un ADELANTO para anotar en la planilla. NO lo anota: aparece un botón para que la persona confirme.', parameters: obj({ bloque: S('"local" o "adelanto"'), desc: S('Qué fue (para adelanto: nombre de la profesional)'), monto: N('Monto en pesos'), medio: S('"MercadoPago" o "Efectivo"'), fecha: S('YYYY-MM-DD; por defecto hoy') }, ['bloque', 'desc', 'monto', 'medio']) },
   { name: 'proponer_sena', description: 'Prepara el registro de una seña pagada en un turno (usar el id del turno que devolvió otra consulta). NO la registra: la persona confirma con un botón.', parameters: obj({ turno_id: S('id del turno'), monto: N(`Monto de la seña; habitual ${SENA_MONTO}`), medio: S('"mercadopago" o "efectivo"') }, ['turno_id', 'monto', 'medio']) },
 ]
@@ -169,6 +182,7 @@ Reglas:
 - No tenés acceso a comisiones de las profesionales, gastos de casa, teléfonos, DNI ni mails. Si te los piden, decí que eso no está en el asistente.
 - Para anotar un gasto o registrar una seña usá proponer_gasto / proponer_sena: eso NO escribe nada, aparece un botón y la persona confirma. Decí "te dejo el botón para confirmar".
 - Señas: el monto habitual es $${SENA_MONTO}; el día del servicio se descuenta del precio. Mercado Pago no informa el nombre de quien paga: para saber si una clienta pagó, buscá cobros por monto y fecha y aclaralo.
+- Para preguntas de cómo usar la app ("¿cómo anoto…?", "¿cómo cancelo…?", "¿dónde…?") usá consultar_manual y explicá los pasos numerados con los nombres de botones tal cual. Si el manual no lo cubre o figura en "No disponible", decilo: nunca inventes botones ni pasos.
 - Los porcentajes más altos en feriados y los descuentos sobre precio de lista son normales.
 - Montos con $ y punto de miles (ej: $15.000). Fechas como dd/mm.`
 
@@ -244,6 +258,7 @@ export async function ejecutar(nombre: string, p: Params, origen: string, accion
     case 'cobros_mercadopago': return cobrosMP(p)
     case 'ventas_planilla': return ventasPlanilla(p)
     case 'servicios_precios': return serviciosPrecios()
+    case 'consultar_manual': return consultarManual(p)
     case 'proponer_gasto': {
       const bloque = norm(p.bloque) === 'adelanto' ? 'adelanto' : 'local'
       const medio = /efect/i.test(p.medio) ? 'Efectivo' : 'MercadoPago'
