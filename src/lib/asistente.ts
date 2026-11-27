@@ -19,6 +19,7 @@ const TZ = 'America/Argentina/Buenos_Aires'
 const MODELO = process.env.GEMINI_MODEL || 'gemini-3.8-flash' // el 2.5 ya no se habilita a cuentas nuevas (27/11/2026)
 const AGENDA_ID = process.env.GOOGLE_SPREADSHEET_AGENDA_ID || '1ope2NNzKTwp43CT8p5dW4MXGD4KUPZVBXJnwfnBTYt4'
 const MAX_VUELTAS = 6
+let usarThinkingBajo = true // se apaga sola si el modelo no acepta thinkingLevel
 
 
 const hoyAR = () => new Date().toLocaleDateString('en-CA', { timeZone: TZ })
@@ -180,11 +181,31 @@ export async function preguntar(historial: Mensaje[], origen: string): Promise<{
   const contents: any[] = historial.slice(-12).map(m => ({ role: m.rol, parts: [{ text: m.texto.slice(0, 2000) }] }))
   const acciones: Accion[] = [], consultas: string[] = []
 
+  const t0 = Date.now()
   for (let vuelta = 0; vuelta < MAX_VUELTAS; vuelta++) {
-    const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${MODELO}:generateContent`, {
+    // Pensar poco: son consultas simples y el plan gratuito con razonamiento largo pasaba el minuto
+    const pedir = (conThinking: boolean) => fetch(`https://generativelanguage.googleapis.com/v1beta/models/${MODELO}:generateContent`, {
       method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
-      body: JSON.stringify({ systemInstruction: { parts: [{ text: SISTEMA() }] }, contents, tools: [{ functionDeclarations: HERRAMIENTAS }], generationConfig: { temperature: 0.2 } }),
+      signal: AbortSignal.timeout(40_000),
+      body: JSON.stringify({
+        systemInstruction: { parts: [{ text: SISTEMA() }] }, contents, tools: [{ functionDeclarations: HERRAMIENTAS }],
+        generationConfig: { temperature: 0.2, ...(conThinking ? { thinkingConfig: { thinkingLevel: 'low' } } : {}) },
+      }),
     })
+    const tv = Date.now()
+    let r: Response
+    try {
+      r = await pedir(usarThinkingBajo)
+      if (r.status === 400 && usarThinkingBajo) {
+        const txt = await r.text()
+        if (/thinking/i.test(txt)) { usarThinkingBajo = false; r = await pedir(false) } // el modelo no acepta el ajuste: seguir sin él
+        else throw new Error(`Gemini 400: ${txt.slice(0, 200)}`)
+      }
+    } catch (e) {
+      if ((e as Error).name === 'TimeoutError') throw new Error('Gemini tardó demasiado en responder. Probá de nuevo o con una pregunta más corta.')
+      throw e
+    }
+    console.log('[asistente] vuelta', vuelta, 'gemini', Date.now() - tv, 'ms', 'total', Date.now() - t0, 'ms')
     if (r.status === 429) throw new Error('Se alcanzó el límite gratuito de Gemini por ahora. Probá en un rato.')
     if (!r.ok) throw new Error(`Gemini ${r.status}: ${(await r.text()).slice(0, 200)}`)
     const j = await r.json()
@@ -198,7 +219,9 @@ export async function preguntar(historial: Mensaje[], origen: string): Promise<{
     for (const { functionCall: fc } of llamadas) {
       consultas.push(fc.name)
       let res: any
+      const tc = Date.now()
       try { res = await ejecutar(fc.name, fc.args || {}, origen, acciones) } catch (e) { res = { error: (e as Error).message } }
+      console.log('[asistente] consulta', fc.name, Date.now() - tc, 'ms')
       respuestas.push({ functionResponse: { name: fc.name, response: { resultado: res } } })
     }
     contents.push({ role: 'user', parts: respuestas })
