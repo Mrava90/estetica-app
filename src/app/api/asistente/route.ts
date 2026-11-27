@@ -1,5 +1,5 @@
 /**
- * Asistente interno (chat con Gemini). Solo Fabi y el administrador.
+ * Asistente interno (chat con Gemini). Solo el usuario del local (kwballester) y el administrador.
  * POST { historial: [{ rol: 'user'|'model', texto }] } → { texto, acciones, consultas }
  */
 import { NextRequest, NextResponse } from 'next/server'

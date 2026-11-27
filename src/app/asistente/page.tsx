@@ -1,6 +1,6 @@
 'use client'
 /**
- * Asistente interno (chat) — pensado para el celular de Fabi.
+ * Asistente interno (chat) — pensado para el celular del local (usuario kwballester).
  * Las respuestas salen de consultas a la app, Mercado Pago y la planilla; anotar algo
  * siempre pide confirmar con un botón.
  */

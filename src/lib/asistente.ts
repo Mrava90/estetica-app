@@ -1,6 +1,6 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 /**
- * Asistente interno (chat) para Fabi — con Gemini (plan gratuito de Google AI Studio).
+ * Asistente interno (chat) del local (usuario kwballester) — con Gemini (plan gratuito de Google AI Studio).
  *
  * Gemini NUNCA entra solo a los datos: decide qué consulta hacer y esta app la ejecuta
  * con nuestro código, devolviéndole solo el resultado. Reglas de privacidad:
@@ -20,8 +20,8 @@ const MODELO = process.env.GEMINI_MODEL || 'gemini-2.5-flash'
 const AGENDA_ID = process.env.GOOGLE_SPREADSHEET_AGENDA_ID || '1ope2NNzKTwp43CT8p5dW4MXGD4KUPZVBXJnwfnBTYt4'
 const MAX_VUELTAS = 6
 
-/** Quién puede usarlo: Fabi y el administrador. */
-export const USUARIOS_ASISTENTE = ['fabiana@estetica.local', 'ravamartin@gmail.com']
+/** Quién puede usarlo: el usuario del local (kwballester) y el administrador. */
+export const USUARIOS_ASISTENTE = ['kwballester@estetica.local', 'ravamartin@gmail.com']
 
 const hoyAR = () => new Date().toLocaleDateString('en-CA', { timeZone: TZ })
 const diaAR = (iso: string) => new Date(iso).toLocaleDateString('en-CA', { timeZone: TZ })
@@ -163,7 +163,7 @@ const HERRAMIENTAS = [
   { name: 'proponer_sena', description: 'Prepara el registro de una seña pagada en un turno (usar el id del turno que devolvió otra consulta). NO la registra: la persona confirma con un botón.', parameters: obj({ turno_id: S('id del turno'), monto: N(`Monto de la seña; habitual ${SENA_MONTO}`), medio: S('"mercadopago" o "efectivo"') }, ['turno_id', 'monto', 'medio']) },
 ]
 
-const SISTEMA = () => `Sos el asistente interno de Ka Wirth Villa Ballester (salón de uñas, pestañas y estética). Hablás con Fabi, la encargada. Respondé en español rioplatense, corto y claro, como en un WhatsApp de trabajo.
+const SISTEMA = () => `Sos el asistente interno de Ka Wirth Villa Ballester (salón de uñas, pestañas y estética). Hablás con el personal del local. Respondé en español rioplatense, corto y claro, como en un WhatsApp de trabajo.
 Hoy es ${hoyAR()} (hora Argentina).
 Reglas:
 - Usá SIEMPRE las consultas para responder sobre turnos, clientas, cobros, ventas, precios o señas. Nunca inventes datos ni montos; si una consulta no trae lo que se pide, decilo.
