@@ -16,7 +16,7 @@ import { consultaSenasPendientes, SENA_MONTO } from '@/lib/senas'
 import { GoogleAuth } from 'google-auth-library'
 
 const TZ = 'America/Argentina/Buenos_Aires'
-const MODELO = process.env.GEMINI_MODEL || 'gemini-2.5-flash'
+const MODELO = process.env.GEMINI_MODEL || 'gemini-3.8-flash' // el 2.5 ya no se habilita a cuentas nuevas (27/11/2026)
 const AGENDA_ID = process.env.GOOGLE_SPREADSHEET_AGENDA_ID || '1ope2NNzKTwp43CT8p5dW4MXGD4KUPZVBXJnwfnBTYt4'
 const MAX_VUELTAS = 6
 
