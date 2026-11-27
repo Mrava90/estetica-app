@@ -1,10 +1,11 @@
 /**
- * Asistente interno (chat con Gemini). Solo el usuario del local (kwballester) y el administrador.
+ * Asistente interno (chat con Gemini). Lo usa todo el personal del local (27/11/2026).
  * POST { historial: [{ rol: 'user'|'model', texto }] } → { texto, acciones, consultas }
  */
 import { NextRequest, NextResponse } from 'next/server'
 import { createClient } from '@/lib/supabase/server'
-import { preguntar, USUARIOS_ASISTENTE, type Mensaje } from '@/lib/asistente'
+import { isStaffUser } from '@/lib/constants'
+import { preguntar, type Mensaje } from '@/lib/asistente'
 
 export const dynamic = 'force-dynamic'
 export const maxDuration = 60
@@ -12,7 +13,7 @@ export const maxDuration = 60
 export async function POST(request: NextRequest) {
   const supabase = await createClient()
   const { data: { user } } = await supabase.auth.getUser()
-  if (!user?.email || !USUARIOS_ASISTENTE.includes(user.email)) return NextResponse.json({ error: 'Sin acceso' }, { status: 403 })
+  if (!user?.email || !isStaffUser(user)) return NextResponse.json({ error: 'Sin acceso' }, { status: 403 })
   const b = await request.json().catch(() => null)
   const historial: Mensaje[] = Array.isArray(b?.historial)
     ? b.historial.filter((m: Mensaje) => (m?.rol === 'user' || m?.rol === 'model') && typeof m.texto === 'string' && m.texto.trim())

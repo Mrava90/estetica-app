@@ -2,13 +2,13 @@
 /**
  * Burbuja del asistente en el calendario (como el botón de WhatsApp): tocás y se abre la
  * conversación a un costado; se minimiza y sigue ahí con la charla guardada.
- * Solo aparece para los usuarios habilitados.
+ * Aparece para todo el personal del local.
  */
 import { useCallback, useEffect, useState } from 'react'
 import { MessageCircle, Minus, Maximize2 } from 'lucide-react'
 import Link from 'next/link'
 import { createClient } from '@/lib/supabase/client'
-import { USUARIOS_ASISTENTE } from '@/lib/asistente-usuarios'
+import { isStaffUser } from '@/lib/constants'
 import { ChatAsistente } from './ChatAsistente'
 
 const ABIERTO = 'asistente-abierto'
@@ -20,7 +20,7 @@ export function AsistenteFlotante() {
 
   useEffect(() => {
     createClient().auth.getUser().then(({ data }) => {
-      setHabilitado(!!data.user?.email && USUARIOS_ASISTENTE.includes(data.user.email))
+      setHabilitado(isStaffUser(data.user))
       try { setAbierto(localStorage.getItem(ABIERTO) === '1') } catch { /* sin storage */ }
     })
   }, [])

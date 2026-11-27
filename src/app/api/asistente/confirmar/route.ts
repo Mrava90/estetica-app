@@ -3,7 +3,8 @@
  */
 import { NextRequest, NextResponse } from 'next/server'
 import { createClient } from '@/lib/supabase/server'
-import { confirmarAccion, USUARIOS_ASISTENTE, type Accion } from '@/lib/asistente'
+import { isStaffUser } from '@/lib/constants'
+import { confirmarAccion, type Accion } from '@/lib/asistente'
 
 export const dynamic = 'force-dynamic'
 export const maxDuration = 60
@@ -11,7 +12,7 @@ export const maxDuration = 60
 export async function POST(request: NextRequest) {
   const supabase = await createClient()
   const { data: { user } } = await supabase.auth.getUser()
-  if (!user?.email || !USUARIOS_ASISTENTE.includes(user.email)) return NextResponse.json({ error: 'Sin acceso' }, { status: 403 })
+  if (!user?.email || !isStaffUser(user)) return NextResponse.json({ error: 'Sin acceso' }, { status: 403 })
   const b = await request.json().catch(() => null)
   const a = b?.accion as Accion | undefined
   if (!a || (a.tipo !== 'gasto' && a.tipo !== 'sena')) return NextResponse.json({ error: 'Acción inválida' }, { status: 400 })
