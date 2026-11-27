@@ -20,7 +20,6 @@ const MODELO = process.env.GEMINI_MODEL || 'gemini-3.8-flash' // el 2.5 ya no se
 const AGENDA_ID = process.env.GOOGLE_SPREADSHEET_AGENDA_ID || '1ope2NNzKTwp43CT8p5dW4MXGD4KUPZVBXJnwfnBTYt4'
 const MAX_VUELTAS = 6
 
-export { USUARIOS_ASISTENTE } from '@/lib/asistente-usuarios'
 
 const hoyAR = () => new Date().toLocaleDateString('en-CA', { timeZone: TZ })
 const diaAR = (iso: string) => new Date(iso).toLocaleDateString('en-CA', { timeZone: TZ })
