@@ -282,12 +282,12 @@ export function ConsultasPanel() {
   const [tab, setTab] = useState<Tab>('hoy')
   return (
     <div className="flex h-full min-h-0 flex-col">
-      <div className="flex gap-1.5 overflow-x-auto border-b p-2">
+      <div className="grid grid-cols-5 gap-1.5 border-b p-2">
         {TABS.map(t => (
           <button key={t.v} type="button" onClick={() => setTab(t.v)}
-            className={`shrink-0 rounded-full border px-3 py-1.5 text-sm ${tab === t.v ? 'border-fuchsia-600 bg-fuchsia-600 text-white' : ''}`}>{t.l}</button>
+            className={`rounded-full border px-1 py-1.5 text-center text-xs leading-tight ${tab === t.v ? 'border-fuchsia-600 bg-fuchsia-600 text-white' : ''}`}>{t.l}</button>
         ))}
-        <Link href="/gasto" className="shrink-0 rounded-full border px-3 py-1.5 text-sm">+ Gasto</Link>
+        <Link href="/gasto" className="rounded-full border px-1 py-1.5 text-center text-xs leading-tight">+ Gasto</Link>
       </div>
       <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain p-3">
         {tab === 'hoy' && <Turnos />}
