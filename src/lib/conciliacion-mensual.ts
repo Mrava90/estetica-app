@@ -7,7 +7,7 @@
  * Es el mismo criterio que los scripts de auditoria de kawirth-backup
  * (nov-auditoria.cjs). NUNCA escribe en la planilla.
  *
- * Limites conocidos de la API de MP: no muestra transferencias por CBU/CVU ni
+ * Las transferencias por CBU/CVU salen del reporte de dinero (salidasCBU). La API no muestra
  * rendimientos; la comision exacta sale del export de liquidaciones (CSV).
  *
  * Lo usa /api/cron/conciliacion-mensual (el ultimo dia operativo del mes).
@@ -80,10 +80,53 @@ export async function ultimoDiaOperativo(sb: SupabaseClient, mes: string): Promi
   return null
 }
 
+// ── salidas por CBU/CVU ──────────────────────────────────
+// Errores viejos que ya no afectan nada (Martín 28/11/2026: SSR J385 es de marzo, fila protegida)
+const ERRORES_IGNORADOS = new Set(['Nueva Agenda|SSR|J385'])
+// Servicios sin cobro que están bien (confirmados por Martín): gift cards cobradas en otro mes, sorteos
+const VENTAS_OK = new Set(['SSR|1044' /* Edith Delgado 11/11/2026, gift card */])
+
+/**
+ * Reporte de "dinero disponible" (release report) de MP: trae las salidas por
+ * CBU/CVU (filas payout) que /payments/search no muestra. Se genera a pedido y
+ * tarda ~1 minuto. Si falla, devuelve null y el informe lo aclara.
+ */
+async function salidasCBU(mes: string, hasta: string, MPH: Record<string, string>) {
+  try {
+    const desde = Date.parse(`${mes}-01T00:00:00-03:00`), fin = Date.parse(`${hasta}T23:59:59-03:00`)
+    const listar = async () => {
+      const lista = await (await fetch('https://api.mercadopago.com/v1/account/release_report/list', { headers: MPH })).json()
+      return (Array.isArray(lista) ? lista : []).filter((l: any) => l.file_name && Date.parse(l.begin_date) === desde && Math.abs(Date.parse(l.end_date) - fin) < 1000)
+    }
+    // date_created viene con zona corrida: se reconoce el reporte nuevo por no estar en la lista de antes
+    const previos = new Set((await listar()).map((l: any) => l.file_name))
+    const r = await fetch('https://api.mercadopago.com/v1/account/release_report', {
+      method: 'POST', headers: { ...MPH, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ begin_date: new Date(desde).toISOString().replace('.000', ''), end_date: new Date(fin).toISOString().replace('.000', '') }),
+    })
+    if (!r.ok) return null
+    const t0 = Date.now()
+    while (Date.now() - t0 < 180000) {
+      await new Promise(res => setTimeout(res, 10000))
+      const x = (await listar()).find((l: any) => !previos.has(l.file_name))
+      if (!x) continue
+      const csv = await (await fetch('https://api.mercadopago.com/v1/account/release_report/' + x.file_name, { headers: MPH })).text()
+      const [cab, ...filas] = csv.trim().split(/\r?\n/).map(l => l.split(';'))
+      const c = (n: string) => cab.indexOf(n)
+      return filas.filter(f => f[c('DESCRIPTION')] === 'payout').map(f => ({
+        id: f[c('SOURCE_ID')], dia: diaAR(f[c('DATE')]), hora: horaAR(f[c('DATE')]), monto: parseFloat(f[c('NET_DEBIT_AMOUNT')]) || 0,
+      }))
+    }
+    return null
+  } catch { return null }
+}
+
 // ── conciliacion ─────────────────────────────────────────
 export async function conciliar(sb: SupabaseClient, mes: string, hasta: string) {
   const EN = (f: string | null) => !!f && f.startsWith(mes) && f <= hasta
   const MPH = { Authorization: 'Bearer ' + process.env.MP_ACCESS_TOKEN }
+  // Las salidas por CBU/CVU no salen en /payments/search: se piden al reporte de dinero (tarda ~1 min, va en paralelo)
+  const pPayouts = salidasCBU(mes, hasta, MPH)
 
   // 1. Mercado Pago (la busqueda omite pagos al azar: varias pasadas + los ya vistos por la app)
   const me = await (await fetch('https://api.mercadopago.com/users/me', { headers: MPH })).json()
@@ -102,7 +145,10 @@ export async function conciliar(sb: SupabaseClient, mes: string, hasta: string) 
   // Movimientos con la reserva: Martín deja la cuenta en $0 a fin de mes pasando todo a la reserva y
   // rescata de ahí lo que necesita (aparecen como partition_transfer desde silvisole, o POTS_).
   const esReserva = (p: any) => String(p.external_reference || '').startsWith('POTS_') || p.operation_type === 'partition_transfer'
-  const reserva = aprob.filter(esReserva).map(p => ({ dia: diaAR(p.date_approved || p.date_created), hora: horaAR(p.date_approved || p.date_created), monto: p.transaction_amount, entra: p.collector_id === me.id, sentido: p.collector_id === me.id ? 'sale de la reserva a la cuenta' : 'va a la reserva' }))
+  // En los POTS3_..._1_0 la plata sale de la reserva a la cuenta; en los _0_0 va a la reserva
+  // (cobrador y pagador son la misma cuenta, así que el collector no sirve para saber el sentido).
+  const entraDeReserva = (p: any) => { const m = String(p.external_reference || '').match(/^POTS\d*_.*_(\d)_\d+$/); return m ? m[1] === '1' : p.collector_id === me.id }
+  const reserva = aprob.filter(esReserva).map(p => ({ dia: diaAR(p.date_approved || p.date_created), hora: horaAR(p.date_approved || p.date_created), monto: p.transaction_amount, entra: entraDeReserva(p), sentido: entraDeReserva(p) ? 'sale de la reserva a la cuenta' : 'va a la reserva' }))
   const movs = aprob.filter(p => !esReserva(p)).map(p => {
     const propio = p.collector_id === me.id
     const pagado = p.transaction_details?.total_paid_amount ?? p.transaction_amount
@@ -159,7 +205,7 @@ export async function conciliar(sb: SupabaseClient, mes: string, hasta: string) 
       if (!cliente && !entrada) continue
       const d = num(ru[3])
       // Lista > cobrado es válido si es un descuento (hasta 20%); se marca si cobró mucho menos o nada
-      if (d != null && d > (entrada ?? 0) && !(entrada && entrada / d >= 0.8)) dMayorQueE.push({ hoja: tab, fila: i + 1, fecha: cur, cliente, servicio: String(r[2] || '').trim(), d, e: entrada })
+      if (d != null && d > (entrada ?? 0) && !(entrada && entrada / d >= 0.8) && !VENTAS_OK.has(`${tab}|${i + 1}`)) dMayorQueE.push({ hoja: tab, fila: i + 1, fecha: cur, cliente, servicio: String(r[2] || '').trim(), d, e: entrada })
       for (const c of [3, 4, 8]) if (ru[c] != null && !/^s*-?s*$/.test(String(ru[c])) && typeof ru[c] !== 'number') textoNoNumero.push({ hoja: tab, fila: i + 1, valor: ru[c], desc: `${cliente} · columna ${'ABCDEFGHI'[c]}` })
       ventas.push({ hoja: tab, fila: i + 1, fecha: cur, cliente, servicio: String(r[2] || '').trim(), base: d, entrada, medio: String(r[5] || '').trim(), prof: String(r[6] || '').trim(), pct: pct(ru[7]), comision: num(ru[8]) })
     }
@@ -249,7 +295,19 @@ export async function conciliar(sb: SupabaseClient, mes: string, hasta: string) 
   }
   const egresosSinGasto = egresos.filter(e => !e.gasto && !e.liq)
   const esComisionMP = (x: any) => /comisi/i.test(x.desc) && /\b(mp|mercado)/i.test(x.desc)
+  // Salidas por CBU/CVU (reporte de dinero): contra gastos anotados como MP y contra la liquidación anterior
+  const payouts = await pPayouts
+  const cbuSinGasto: any[] = [], cbuLiq: any[] = []
+  let cbuAnotadas = 0
+  for (const p of payouts || []) {
+    const i = gastosMes.findIndex((x, k) => !usadoG.has(k) && /mercado/i.test(x.medio) && Math.abs(x.monto - p.monto) < 1 && dias(x.fecha, p.dia) <= 3)
+    if (i >= 0) { usadoG.add(i); cbuAnotadas++; continue }
+    const k = liqAnt.findIndex((l, j) => !usadaL.has(j) && [l.falta, l.comisiones].some(m => m != null && Math.abs(m - p.monto) < 1))
+    if (k >= 0) { usadaL.add(k); cbuLiq.push({ ...p, prof: liqAnt[k].prof }); continue }
+    cbuSinGasto.push(p)
+  }
   const gastosMPSinEgreso = gastosMes.filter((x, k) => !usadoG.has(k) && /mercado/i.test(x.medio) && !esComisionMP(x))
+  const adelantoFueraDeBloque = gastosMes.filter(x => x.bloque !== 'ADELANTO' && /adelanto/i.test(x.desc))
   const comisionMPAnotada = gastosMes.filter(esComisionMP).reduce((s, x) => s + x.monto, 0)
 
   const comMal: any[] = [], comFalta: any[] = []
@@ -269,7 +327,7 @@ export async function conciliar(sb: SupabaseClient, mes: string, hasta: string) 
   const duplicadas = agrupar(v => `${v.fecha}|${norm(v.cliente)}|${norm(v.servicio)}|${v.entrada}`).filter(x => x.length > 1)
   const enDosHojas = agrupar(v => `${v.fecha}|${norm(v.cliente)}|${v.entrada}`).filter(x => new Set(x.map(v => v.hoja)).size > 1)
   const medioRaro = ventas.filter(v => v.entrada > 0 && !/^(efectivo|mercado ?pago|gift ?card)$/i.test(v.medio))
-  const sinEntrada = ventas.filter(v => v.cliente && !(v.entrada > 0))
+  const sinEntrada = ventas.filter(v => v.cliente && !(v.entrada > 0) && !VENTAS_OK.has(`${v.hoja}|${v.fila}`))
   const montosRaros = ventas.filter(v => v.entrada > 0 && (v.entrada > 90000 || v.entrada < 5000))
 
   const porProf: Record<string, { nombre: string; ventas: number; comision: number; filas: number }> = {}
@@ -293,6 +351,9 @@ export async function conciliar(sb: SupabaseClient, mes: string, hasta: string) 
 
   // 4. Las 3 planillas: errores, bloques desactualizados y contabilidad (RESUMEN ANUAL)
   const planillas = await revisarPlanillas(L, { mes, hasta, ventas, porProf, gastosLocal: gastosPorBloque.LOCAL || 0 })
+  planillas.errores = planillas.errores
+    .map(e => { const celdas = e.celdas.filter(c => !ERRORES_IGNORADOS.has(`${e.planilla}|${e.hoja}|${c}`)); return { ...e, celdas, total: e.total - (e.celdas.length - celdas.length) } })
+    .filter(e => e.total > 0)
 
   // 5. Caja de Mercado Pago: lo que debería mostrar la app partiendo de lo anotado
   const comisionMP = -suma(movs, m => m.fee)
@@ -304,7 +365,7 @@ export async function conciliar(sb: SupabaseClient, mes: string, hasta: string) 
     pagosLiq: suma(pagosLiq, e => e.monto),
     comisionNoAnotada: comisionMP - comisionMPAnotada,
     cobrosSinVenta: suma(cobrosSinVenta, c => c.bruto),
-    egresosSinGasto: suma(egresosSinGasto, e => e.monto),
+    egresosSinGasto: suma(egresosSinGasto, e => e.monto) + suma(cbuSinGasto, e => e.monto),
     esperado: 0,
   }
   cajaMP.esperado = cajaMP.saldoInicial + cajaMP.planilla + rescates - aReserva - cajaMP.pagosLiq - cajaMP.comisionNoAnotada + cajaMP.cobrosSinVenta - cajaMP.egresosSinGasto
@@ -319,102 +380,105 @@ export async function conciliar(sb: SupabaseClient, mes: string, hasta: string) 
     mp: {
       cobros: cobros.length, totCobros: suma(cobros, c => c.bruto), egresos: egresos.length, totEgresos: suma(egresos, e => e.monto),
       comisionMP, comisionMPAnotada, reserva, pagosLiq, caja: cajaMP,
+      cbu: { leido: payouts != null, total: payouts?.length ?? 0, anotadas: cbuAnotadas, liq: cbuLiq },
       ventasMPPlanilla: suma(vMP, v => v.entrada), gastosMPPlanilla: suma(gastosMes.filter(x => /mercado/i.test(x.medio)), x => x.monto),
     },
     porProf, liqMes, liqControl, adelantos, planillas,
-    alertas: { cobrosSinVenta, ventasMPSinCobro, egresosSinGasto, gastosMPSinEgreso, comMal, comFalta, pctRaros, duplicadas, enDosHojas, medioRaro, sinEntrada, montosRaros, dMayorQueE, saltosFecha, gastosSinFecha, textoNoNumero },
+    alertas: { cobrosSinVenta, ventasMPSinCobro, egresosSinGasto, cbuSinGasto, adelantoFueraDeBloque, gastosMPSinEgreso, comMal, comFalta, pctRaros, duplicadas, enDosHojas, medioRaro, sinEntrada, montosRaros, dMayorQueE, saltosFecha, gastosSinFecha, textoNoNumero },
   }
 }
 
 // ── informe HTML ─────────────────────────────────────────
+// Arriba lo más destacado (números), después el resumen directo: qué hay que revisar,
+// qué está bien y qué es solo informativo. Sin tablas largas.
 type R = Awaited<ReturnType<typeof conciliar>>
 const esc = (s: any) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
-const td = (s: any, right = false) => `<td style="padding:4px 8px;border-bottom:1px solid #eee;${right ? 'text-align:right;white-space:nowrap;' : ''}">${s}</td>`
-const tabla = (cab: string[], filas: any[][], derecha: number[] = []) => filas.length === 0 ? '' :
-  `<table style="border-collapse:collapse;width:100%;font-size:13px;margin:6px 0 14px;"><tr>${cab.map((c, i) => `<th style="text-align:${derecha.includes(i) ? 'right' : 'left'};padding:4px 8px;background:#fdf2f8;color:#831843;">${c}</th>`).join('')}</tr>${filas.map(f => `<tr>${f.map((c, i) => td(c, derecha.includes(i))).join('')}</tr>`).join('')}</table>`
-const h2 = (t: string) => `<h2 style="color:#a21caf;font-size:17px;margin:24px 0 6px;">${t}</h2>`
-const alerta = (titulo: string, nota: string, cab: string[], filas: any[][], der: number[] = []) => filas.length === 0 ? '' :
-  `<h3 style="font-size:14px;margin:16px 0 2px;">⚠️ ${titulo} (${filas.length})</h3>${nota ? `<p style="margin:0;color:#6b7280;font-size:12px;">${nota}</p>` : ''}${tabla(cab, filas, der)}`
+const h2 = (t: string) => `<h2 style="color:#a21caf;font-size:16px;margin:22px 0 6px;">${t}</h2>`
+const fila = (k: string, v: string) => `<tr><td style="padding:5px 8px;border-bottom:1px solid #f3e8ff;">${k}</td><td style="padding:5px 8px;border-bottom:1px solid #f3e8ff;text-align:right;white-space:nowrap;">${v}</td></tr>`
+const lista = (items: string[]) => items.length ? `<ul style="margin:4px 0 8px;padding-left:20px;font-size:14px;line-height:1.5;">${items.map(i => `<li style="margin:0 0 6px;">${i}</li>`).join('')}</ul>` : ''
+/** Lista en una línea con tope, para que no se haga eterna */
+function enLinea<T>(xs: T[], f: (x: T) => string, max = 6) {
+  return xs.slice(0, max).map(f).join(' · ') + (xs.length > max ? ` · y ${xs.length - max} más` : '')
+}
+const cap = (s: string) => s.charAt(0).toUpperCase() + s.slice(1)
 
 export function armarInforme(r: R): { asunto: string; html: string; cantAlertas: number } {
-  const a = r.alertas
-  const mesTit = r.nombreMes.charAt(0).toUpperCase() + r.nombreMes.slice(1)
+  const a = r.alertas, pl = r.planillas, mp = r.mp
+  const mesTit = cap(r.nombreMes)
+  const mesAnt = MESES[(+r.mes.slice(5) + 10) % 12]
   const variacion = r.totales.mesAnterior ? (r.totales.ventas / r.totales.mesAnterior - 1) * 100 : null
-  const pl = r.planillas
-  const bloques = [
-    alerta('Errores en las planillas', 'Celdas que muestran un error en cualquier pestaña de las 3 planillas (las copias por IMPORTRANGE no se cuentan: el error está en el original).', ['Planilla', 'Pestaña', 'Error', 'Celdas'],
-      pl.errores.map(e => [e.planilla, esc(e.hoja), e.valor, e.celdas.join(', ') + (e.total > e.celdas.length ? ` y ${e.total - e.celdas.length} más` : '')])),
-    alerta('Planillas desactualizadas o con fórmulas mal armadas', '', ['Planilla', 'Pestaña', 'Dónde', 'Problema'], pl.problemas.map(p => [p.planilla, esc(p.hoja), p.donde, esc(p.problema)])),
-    alerta('Comisión de Mercado Pago sin anotar', 'Lo que cobró MP de comisión según la API contra la fila "Comisiones MP" de Gastos.', ['Según MP', 'Anotada', 'Diferencia'],
-      Math.abs(r.mp.comisionMP - r.mp.comisionMPAnotada) > 500 ? [[$(r.mp.comisionMP), $(r.mp.comisionMPAnotada), $(r.mp.comisionMP - r.mp.comisionMPAnotada)]] : [], [0, 1, 2]),
-    alerta('Liquidación mensual: profesionales que faltan o no coinciden', 'Comparado contra la suma de sus filas en KW + SSR.', ['Profesional', 'Ventas filas', 'Ventas liq.', 'Comisión filas', 'Comisión liq.'],
-      r.liqControl.filter(p => p.falta || Math.abs((p.liqVentas ?? 0) - p.ventas) > 1 || Math.abs((p.liqComision ?? 0) - p.comision) > 1).map(p => [esc(p.nombre) + (p.falta ? ' <b>(no está)</b>' : ''), $(p.ventas), $(p.liqVentas), $(p.comision), $(p.liqComision)]), [1, 2, 3, 4]),
-    alerta('Valores que no suman (texto o error de fórmula)', 'Un número con coma decimal queda como texto (en esta planilla el decimal es punto); #VALUE! suele ser una celda con texto donde va un número.', ['Hoja', 'Fila', 'Valor', 'Detalle'], a.textoNoNumero.map(x => [x.hoja, x.fila, esc(x.valor), esc(x.desc || '')])),
-    alerta('Cobros de Mercado Pago sin venta en la planilla', '', ['Día', 'Hora', 'Monto', 'Canal', 'Pagador', 'Pista'], a.cobrosSinVenta.map(c => [ddmm(c.dia), c.hora, $(c.bruto), c.canal, esc(c.pagador), esc(c.pista)]), [2]),
-    alerta('Ventas anotadas como Mercado Pago sin cobro', '', ['Hoja', 'Fila', 'Día', 'Clienta', 'Monto'], a.ventasMPSinCobro.map(v => [v.hoja, v.fila, ddmm(v.fecha), esc(v.cliente), $(v.entrada)]), [4]),
-    alerta('Salidas de Mercado Pago sin gasto anotado', 'Ya se descontaron los pagos de la liquidación del mes anterior y los movimientos con la reserva. Lo que queda falta anotarlo en Gastos.', ['Día', 'Monto', 'Descripción', 'Tipo'], a.egresosSinGasto.map(e => [ddmm(e.dia), $(e.monto), esc(e.desc), e.tipoOp]), [1]),
-    alerta('Gastos anotados como Mercado Pago que la API no muestra', 'Normal si salieron por CBU/CVU (la API no las ve): confirmar en la app de MP.', ['Bloque', 'Fila', 'Día', 'Descripción', 'Monto'], a.gastosMPSinEgreso.map(x => [x.bloque, x.fila, ddmm(x.fecha), esc(x.desc), $(x.monto)]), [4]),
-    alerta('Base (D) mayor que lo cobrado (E)', 'Los descuentos de hasta 20% sobre lista no se marcan (son válidos). Estos cobraron mucho menos o nada.', ['Hoja', 'Fila', 'Día', 'Clienta', 'Servicio', 'D', 'E'], a.dMayorQueE.map(x => [x.hoja, x.fila, ddmm(x.fecha), esc(x.cliente), esc(x.servicio), $(x.d), $(x.e)]), [5, 6]),
-    alerta('Comisión mal calculada', '', ['Hoja', 'Fila', 'Día', 'Clienta', 'Prof.', '%', 'Comisión', 'Esperada'], a.comMal.map(v => [v.hoja, v.fila, ddmm(v.fecha), esc(v.cliente), esc(v.prof), Math.round(v.pct * 100) + '%', $(v.comision), $(v.esperado)]), [6, 7]),
-    alerta('Comisión incompleta', '', ['Hoja', 'Fila', 'Día', 'Clienta', 'Problema'], a.comFalta.map(v => [v.hoja, v.fila, ddmm(v.fecha), esc(v.cliente), v.problema])),
-    alerta('Porcentaje distinto al habitual', 'Puede ser a propósito (días especiales).', ['Hoja', 'Fila', 'Día', 'Clienta', 'Prof.', '%', 'Habitual'], a.pctRaros.map(v => [v.hoja, v.fila, ddmm(v.fecha), esc(v.cliente), esc(v.prof), Math.round(v.pct * 100) + '%', v.habitual + '%'])),
-    alerta('Ventas sin medio de pago o medio raro', '', ['Hoja', 'Fila', 'Día', 'Clienta', 'Monto', 'Medio'], a.medioRaro.map(v => [v.hoja, v.fila, ddmm(v.fecha), esc(v.cliente), $(v.entrada), esc(v.medio || '(vacío)')]), [4]),
-    alerta('Ventas sin monto cobrado', 'Si es un sorteo, está bien.', ['Hoja', 'Fila', 'Día', 'Clienta', 'Servicio', 'Base'], a.sinEntrada.map(v => [v.hoja, v.fila, ddmm(v.fecha), esc(v.cliente), esc(v.servicio), $(v.base)]), [5]),
-    alerta('Montos fuera de lo normal', 'Más de $90.000 o menos de $5.000: revisar si sobra o falta un cero.', ['Hoja', 'Fila', 'Día', 'Clienta', 'Servicio', 'Monto'], a.montosRaros.map(v => [v.hoja, v.fila, ddmm(v.fecha), esc(v.cliente), esc(v.servicio), $(v.entrada)]), [5]),
-    alerta('Ventas repetidas', '', ['Filas'], a.duplicadas.map(x => [x.map((v: any) => `${v.hoja} f${v.fila} ${ddmm(v.fecha)} ${esc(v.cliente)} ${$(v.entrada)}`).join(' / ')])),
-    alerta('Misma clienta y monto en KW y SSR', '', ['Filas'], a.enDosHojas.map(x => [x.map((v: any) => `${v.hoja} f${v.fila} ${ddmm(v.fecha)} ${esc(v.cliente)} ${$(v.entrada)}`).join(' / ')])),
-    alerta('Fechas fuera de orden', '', ['Hoja', 'Fila', 'Antes', 'Ahora'], a.saltosFecha.map(x => [x.hoja, x.fila, ddmm(x.antes), ddmm(x.ahora)])),
-    alerta('Gastos sin fecha', '', ['Bloque', 'Fila', 'Descripción', 'Monto'], a.gastosSinFecha.map(x => [x.bloque, x.fila, esc(x.desc), $(x.monto)]), [3]),
-  ].filter(Boolean)
-  const cantAlertas = bloques.length
+  const difComMP = mp.comisionMP - mp.comisionMPAnotada
+  const liqMal = r.liqControl.filter(p => p.falta || Math.abs((p.liqVentas ?? 0) - p.ventas) > 1 || Math.abs((p.liqComision ?? 0) - p.comision) > 1)
+  const contabMal = pl.contab.filter(c => c.resumen != null && Math.abs(c.resumen - c.agenda) > 1)
+  const v = (x: any) => `${x.hoja} f${x.fila} ${esc(cap(String(x.cliente || '').trim()))} (${ddmm(x.fecha)})`
 
-  const html = `<div style="font-family:Arial,sans-serif;max-width:760px;margin:0 auto;color:#111;">
-  <h1 style="color:#a21caf;font-size:21px;margin:0 0 4px;">Conciliación ${mesTit} ${r.mes.slice(0, 4)} — Ka Wirth Villa Ballester</h1>
-  <p style="color:#6b7280;margin:0 0 12px;font-size:13px;">Del 01/${r.mes.slice(5)} al ${ddmm(r.hasta)} (último día operativo según el calendario). Revisa Nueva Agenda, PLANILLAS BALLESTER y RESUMEN ANUAL contra Mercado Pago. Solo lectura: no se modificó ninguna planilla.</p>
-  <p style="font-size:15px;margin:0 0 6px;"><b>${cantAlertas === 0 ? '✅ Sin diferencias para revisar.' : `⚠️ ${cantAlertas} tema${cantAlertas === 1 ? '' : 's'} para revisar (abajo).`}</b></p>
-  ${h2('Resumen del mes')}
-  ${tabla(['Concepto', 'Monto'], [
-    ['<b>Ventas totales</b>', `<b>${$(r.totales.ventas)}</b>`],
-    ['&nbsp;&nbsp;KW', $(r.totales.porHoja.KW)], ['&nbsp;&nbsp;SSR', $(r.totales.porHoja.SSR)],
-    ...Object.entries(r.totales.porMedio).map(([k, v]) => ['&nbsp;&nbsp;' + esc(k), $(v)]),
-    [`Mismo período del mes anterior`, `${$(r.totales.mesAnterior)}${variacion != null ? ` (${variacion >= 0 ? '+' : ''}${variacion.toFixed(1).replace('.', ',')}%)` : ''}`],
-    ...Object.entries(r.totales.gastosPorBloque).map(([k, v]) => ['Gastos ' + k.toLowerCase(), $(v)]),
-    ['Resumen caja diaria — efectivo', $(r.totales.resumenEf)], ['Resumen caja diaria — Mercado Pago', $(r.totales.resumenMP)],
-  ], [1])}
-  ${h2('Profesionales')}
-  ${tabla(['Profesional', 'Servicios', 'Ventas', 'Comisión', 'En liquidación'], [
-    ...Object.values(r.porProf).sort((a, b) => b.ventas - a.ventas).map(p => {
-      const l = r.liqControl.find(x => x.nombre === p.nombre)
-      return [esc(p.nombre), p.filas, $(p.ventas), $(p.comision), l?.falta ? '❌ falta' : (Math.abs((l?.liqComision ?? 0) - p.comision) > 1 ? `⚠️ ${$(l?.liqComision)}` : '✅')]
-    }),
-    ...r.liqMes.filter(l => /fabi/i.test(l.prof)).map(l => ['Fabi (fijo)', '', '', $(l.comisiones), '✅']),
-  ], [1, 2, 3])}
-  ${r.adelantos.length ? `<p style="font-size:13px;margin:0;">Adelantos: ${r.adelantos.map(x => `${esc(x.desc)} ${$(x.monto)} (${ddmm(x.fecha)})`).join(' · ')}</p>` : ''}
-  ${h2('Mercado Pago')}
-  ${tabla(['Concepto', 'Monto'], [
-    [`Cobros (${r.mp.cobros})`, $(r.mp.totCobros)], [`Salidas visibles en la API (${r.mp.egresos})`, $(r.mp.totEgresos)],
-    ['Comisión de MP (aprox., API)', $(r.mp.comisionMP)],
-    ['Ventas anotadas como MP en la planilla', $(r.mp.ventasMPPlanilla)], ['Gastos anotados como MP en la planilla', $(r.mp.gastosMPPlanilla)],
-    ...(r.mp.reserva.length ? [[`Movimientos con la reserva (${r.mp.reserva.length})`, r.mp.reserva.map(x => `${ddmm(x.dia)} ${$(x.monto)} ${x.sentido}`).join('<br>')]] : []),
-    ...(r.mp.pagosLiq.length ? [['Pagos de la liquidación del mes anterior', r.mp.pagosLiq.map(x => `${ddmm(x.dia)} ${esc(x.prof)} ${$(x.monto)}`).join('<br>')]] : []),
-  ], [1])}
-  <h3 style="font-size:14px;margin:14px 0 2px;">Caja de Mercado Pago: lo que debería mostrar la app</h3>
-  <p style="margin:0;color:#6b7280;font-size:12px;">Partiendo de lo anotado en la planilla. Compará el resultado con el disponible de la app: si coincide (±$10.000), está todo anotado. Ojo: la API a veces no muestra lo que se pasa a la reserva; si la app da menos, revisá esos pases.</p>
-  ${tabla(['Concepto', 'Monto'], [
-    ['Saldo inicial MP (PARAMETROS del RESUMEN ANUAL)', $(r.mp.caja.saldoInicial)],
-    ['+ Movimiento MP del mes según la planilla (ventas − gastos)', $(r.mp.caja.planilla)],
-    ['+ Rescates de la reserva', $(r.mp.caja.rescates)], ['− Pasado a la reserva', $(-r.mp.caja.aReserva)],
-    ['− Pagos de la liquidación del mes anterior', $(-r.mp.caja.pagosLiq)],
-    ['− Comisión de MP sin anotar', $(-r.mp.caja.comisionNoAnotada)],
-    ['+ Cobros sin venta anotada', $(r.mp.caja.cobrosSinVenta)], ['− Salidas sin gasto anotado', $(-r.mp.caja.egresosSinGasto)],
-    ['<b>Disponible esperado en la app</b>', `<b>${$(r.mp.caja.esperado)}</b>`],
-  ], [1])}
-  ${h2('Contabilidad (RESUMEN ANUAL) contra la agenda')}
-  ${tabla(['Concepto', 'RESUMEN ANUAL', 'Agenda', ''], pl.contab.map(c => [c.concepto, $(c.resumen), $(c.agenda), c.resumen != null && Math.abs(c.resumen - c.agenda) > 1 ? '⚠️' : '✅']), [1, 2])}
-  ${cantAlertas ? h2('Para revisar') + bloques.join('') : ''}
-  <p style="color:#9ca3af;font-size:11px;margin-top:28px;border-top:1px solid #f3e8ff;padding-top:10px;">
-  Generado automáticamente por la app el ${new Date().toLocaleString('es-AR', { timeZone: TZ, hourCycle: 'h23' })}.
-  La API de Mercado Pago no muestra transferencias por CBU/CVU ni rendimientos de la reserva; para la comisión exacta usar el export de liquidaciones.
-  Meses cerrados y filas de otros meses no se revisan.</p></div>`
+  // ── Para revisar ──
+  const revisar: string[] = []
+  const add = (cond: any, txt: () => string) => { if (cond) revisar.push(txt()) }
+  add(a.cbuSinGasto.length, () => `<b>Salidas de Mercado Pago sin anotar en Gastos:</b> ${enLinea(a.cbuSinGasto, (x: any) => `${ddmm(x.dia)} ${$(x.monto)}`)}. El reporte de MP no dice a quién; fijate en la app.`)
+  add(a.egresosSinGasto.length, () => `<b>Pagos de Mercado Pago sin anotar en Gastos:</b> ${enLinea(a.egresosSinGasto, (e: any) => `${ddmm(e.dia)} ${$(e.monto)}${e.desc ? ' ' + esc(e.desc) : ''}`)}.`)
+  add(a.cobrosSinVenta.length, () => `<b>Cobros de Mercado Pago sin venta en la planilla:</b> ${enLinea(a.cobrosSinVenta, (c: any) => `${ddmm(c.dia)} ${$(c.bruto)}${c.pagador ? ' de ' + esc(c.pagador) : ''}${c.pista ? ' (' + esc(c.pista) + ')' : ''}`)}.`)
+  add(a.ventasMPSinCobro.length, () => `<b>Ventas anotadas como Mercado Pago que no aparecen cobradas:</b> ${enLinea(a.ventasMPSinCobro, (x: any) => `${v(x)} ${$(x.entrada)}`)}. ¿Fueron en efectivo?`)
+  add(a.adelantoFueraDeBloque.length, () => `<b>Adelantos anotados fuera del bloque ADELANTO:</b> ${enLinea(a.adelantoFueraDeBloque, (x: any) => `"${esc(x.desc)}" ${$(x.monto)} del ${ddmm(x.fecha)} en ${x.bloque} (fila ${x.fila})`)}. Así no se descuentan de la liquidación.`)
+  add(a.gastosMPSinEgreso.length, () => `<b>Gastos anotados como Mercado Pago que MP no muestra${mp.cbu.leido ? ' (ni por CBU)' : ''}:</b> ${enLinea(a.gastosMPSinEgreso, (x: any) => `${esc(x.desc)} ${$(x.monto)} (${ddmm(x.fecha)})`)}.${mp.cbu.leido ? ' ¿Fueron en efectivo?' : ' Si salieron por CBU/CVU es normal.'}`)
+  add(Math.abs(difComMP) > 500, () => `<b>Comisión de Mercado Pago:</b> MP cobró ${$(mp.comisionMP)} y hay anotado ${$(mp.comisionMPAnotada)} (diferencia ${$(difComMP)}).`)
+  add(liqMal.length, () => `<b>Liquidación mensual que no coincide con las filas:</b> ${liqMal.map(p => `${esc(p.nombre)} ${p.falta ? 'no está' : `comisión ${$(p.comision)} en filas vs ${$(p.liqComision)} en la liquidación`}`).join(' · ')}.`)
+  add(contabMal.length, () => `<b>RESUMEN ANUAL distinto de la agenda:</b> ${contabMal.map(c => `${esc(c.concepto)} ${$(c.resumen)} vs ${$(c.agenda)}`).join(' · ')}.`)
+  add(pl.errores.length, () => `<b>Errores de fórmula:</b> ${pl.errores.map(e => `${e.planilla} › ${esc(e.hoja)} ${e.celdas.join(', ')}${e.total > e.celdas.length ? ` y ${e.total - e.celdas.length} más` : ''} (${e.valor})`).join(' · ')}.`)
+  add(pl.problemas.length, () => `<b>Planillas desactualizadas:</b> ${pl.problemas.map(p => `${p.planilla} › ${esc(p.hoja)} ${p.donde}: ${esc(p.problema)}`).join(' · ')}.`)
+  add(a.textoNoNumero.length, () => `<b>Valores que no suman (texto en vez de número):</b> ${enLinea(a.textoNoNumero, (x: any) => `${x.hoja} f${x.fila} "${esc(x.valor)}"`)}.`)
+  add(a.comMal.length, () => `<b>Comisión mal calculada:</b> ${enLinea(a.comMal, (x: any) => `${v(x)} ${$(x.comision)}, debería ser ${$(x.esperado)}`)}.`)
+  add(a.comFalta.length, () => `<b>Comisión incompleta:</b> ${enLinea(a.comFalta, (x: any) => `${v(x)}: ${x.problema}`)}.`)
+  const sinCobro = [...new Map([...a.dMayorQueE, ...a.sinEntrada].map((x: any) => [x.hoja + x.fila, x])).values()]
+  add(sinCobro.length, () => `<b>Servicios sin cobro o cobrados de menos:</b> ${enLinea(sinCobro, (x: any) => `${v(x)} base ${$(x.d ?? x.base)}, cobrado ${$(x.e ?? x.entrada ?? 0)}`)}. Si fue gift card o sorteo, está bien.`)
+  add(a.medioRaro.length, () => `<b>Ventas sin medio de pago:</b> ${enLinea(a.medioRaro, (x: any) => `${v(x)} ${$(x.entrada)} "${esc(x.medio || 'vacío')}"`)}.`)
+  add(a.montosRaros.length, () => `<b>Montos fuera de lo normal</b> (¿sobra o falta un cero?): ${enLinea(a.montosRaros, (x: any) => `${v(x)} ${$(x.entrada)}`)}.`)
+  add(a.duplicadas.length, () => `<b>Ventas repetidas:</b> ${enLinea(a.duplicadas, (g: any[]) => g.map(v).join(' = '))}.`)
+  add(a.enDosHojas.length, () => `<b>Misma clienta y monto en KW y SSR:</b> ${enLinea(a.enDosHojas, (g: any[]) => g.map(v).join(' = '))}.`)
+  add(a.saltosFecha.length, () => `<b>Fechas fuera de orden:</b> ${enLinea(a.saltosFecha, (x: any) => `${x.hoja} f${x.fila} (${ddmm(x.antes)} → ${ddmm(x.ahora)})`)}.`)
+  add(a.gastosSinFecha.length, () => `<b>Gastos sin fecha:</b> ${enLinea(a.gastosSinFecha, (x: any) => `${x.bloque} f${x.fila} ${esc(x.desc)} ${$(x.monto)}`)}.`)
+  const cantAlertas = revisar.length
+
+  // ── Está bien ──
+  const bien: string[] = []
+  if (!a.cobrosSinVenta.length && !a.ventasMPSinCobro.length) bien.push(`Todos los cobros de Mercado Pago (${mp.cobros}) tienen su venta anotada.`)
+  if (!a.egresosSinGasto.length && !a.cbuSinGasto.length) bien.push(mp.cbu.leido ? `Todas las salidas de Mercado Pago están anotadas, también las ${mp.cbu.total} transferencias por CBU/CVU.` : 'Todas las salidas de Mercado Pago que muestra la API están anotadas.')
+  if (!liqMal.length) bien.push(`La liquidación mensual coincide con las filas: ${Object.values(r.porProf).sort((x, y) => y.comision - x.comision).map(p => `${esc(p.nombre)} ${$(p.comision)}`).join(' · ')}.`)
+  if (!contabMal.length && pl.contab.length) bien.push('El RESUMEN ANUAL coincide con la agenda (ventas, comisiones y gastos del local).')
+  if (!a.comMal.length && !a.comFalta.length) bien.push('Las comisiones están bien calculadas.')
+  if (Math.abs(difComMP) <= 500) bien.push(`La comisión de Mercado Pago está anotada (${$(mp.comisionMPAnotada)}).`)
+  if (!pl.errores.length) bien.push('No hay errores de fórmula en las 3 planillas.')
+
+  // ── Solo informativo ──
+  const info: string[] = []
+  const porDia = new Map<string, any[]>()
+  for (const x of a.pctRaros) { const k = `${x.fecha}|${Math.round(x.pct * 100)}`; porDia.set(k, [...(porDia.get(k) || []), x]) }
+  for (const [k, xs] of porDia) info.push(`${ddmm(k.split('|')[0])}: ${xs.length} servicio${xs.length > 1 ? 's' : ''} al ${k.split('|')[1]}% (habitual ${[...new Set(xs.map(x => x.habitual + '%'))].join('/')}). Si fue feriado o día especial, está bien.`)
+  const liqPagos = [...mp.pagosLiq, ...mp.cbu.liq]
+  if (liqPagos.length) info.push(`Pagos de la liquidación de ${mesAnt}: ${liqPagos.map((x: any) => `${esc(x.prof)} ${$(x.monto)} (${ddmm(x.dia)})`).join(' · ')}.`)
+  if (mp.reserva.length) info.push(`Movimientos con la reserva: ${mp.reserva.map(x => `${ddmm(x.dia)} ${$(x.monto)} ${x.entra ? 'rescatado' : 'guardado'}`).join(' · ')}.`)
+  if (r.adelantos.length) info.push(`Adelantos: ${r.adelantos.map(x => `${esc(x.desc)} ${$(x.monto)} (${ddmm(x.fecha)})`).join(' · ')}.`)
+  if (!mp.cbu.leido) info.push('No se pudo bajar el reporte de dinero de MP: las transferencias por CBU/CVU no se controlaron.')
+
+  const m = r.totales.porMedio
+  const html = `<div style="font-family:Arial,sans-serif;max-width:640px;margin:0 auto;color:#111;">
+  <h1 style="color:#a21caf;font-size:20px;margin:0 0 2px;">Conciliación ${mesTit} ${r.mes.slice(0, 4)} — Ka Wirth</h1>
+  <p style="color:#6b7280;margin:0 0 10px;font-size:12px;">Del 01/${r.mes.slice(5)} al ${ddmm(r.hasta)}. Las 3 planillas contra Mercado Pago. No se modificó nada.</p>
+  <p style="font-size:15px;margin:0 0 4px;"><b>${cantAlertas === 0 ? '✅ Todo en orden.' : `⚠️ ${cantAlertas} cosa${cantAlertas === 1 ? '' : 's'} para revisar.`}</b></p>
+  ${h2('Lo más destacado')}
+  <table style="border-collapse:collapse;width:100%;font-size:14px;">
+  ${fila('<b>Ventas</b>', `<b>${$(r.totales.ventas)}</b>${variacion != null ? ` <span style="color:${variacion >= 0 ? '#15803d' : '#b91c1c'};font-size:12px;">${variacion >= 0 ? '+' : ''}${variacion.toFixed(1).replace('.', ',')}% vs ${mesAnt}</span>` : ''}`)}
+  ${fila('&nbsp;&nbsp;KW · SSR', `${$(r.totales.porHoja.KW)} · ${$(r.totales.porHoja.SSR)}`)}
+  ${fila('&nbsp;&nbsp;Efectivo · Mercado Pago', `${$(m.Efectivo || 0)} · ${$(m.MercadoPago || 0)}`)}
+  ${fila('Comisiones', $(Object.values(r.porProf).reduce((s, p) => s + p.comision, 0)) + (liqMal.length ? ' ⚠️' : ' ✅'))}
+  ${fila('Gastos local · casa · adelantos', `${$(r.totales.gastosPorBloque.LOCAL || 0)} · ${$(r.totales.gastosPorBloque.CASA || 0)} · ${$(r.totales.gastosPorBloque.ADELANTO || 0)}`)}
+  ${fila('<b>Mercado Pago: disponible esperado</b>', `<b>${$(mp.caja.esperado)}</b>`)}
+  </table>
+  <p style="margin:2px 0 0;color:#6b7280;font-size:11px;">El disponible esperado sale de lo anotado; si la app de MP muestra lo mismo (±$10.000), está todo anotado.</p>
+  ${cantAlertas ? h2('Para revisar') + lista(revisar) : ''}
+  ${bien.length ? h2('Está bien') + lista(bien.map(b => '✅ ' + b)) : ''}
+  ${info.length ? h2('Solo informativo') + lista(info) : ''}
+  <p style="color:#9ca3af;font-size:11px;margin-top:24px;border-top:1px solid #f3e8ff;padding-top:8px;">
+  Generado automáticamente el ${new Date().toLocaleString('es-AR', { timeZone: TZ, hourCycle: 'h23' })}. Meses cerrados no se revisan.</p></div>`
   return { asunto: `Conciliación ${mesTit} ${r.mes.slice(0, 4)} — Ka Wirth${cantAlertas ? ` (${cantAlertas} para revisar)` : ' ✅'}`, html, cantAlertas }
 }
