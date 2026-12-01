@@ -233,7 +233,7 @@ export default function MailsSeccion() {
             <div key={p.id} className="flex items-center gap-3 rounded-lg border p-2.5">
               {p.promociones?.imagen_url
                 // eslint-disable-next-line @next/next/no-img-element
-                ? <img src={p.promociones.imagen_url} alt="" className="h-10 w-10 rounded object-cover shrink-0" />
+                ? <img src={p.promociones.imagen_url.replace("{cliente}", "muestra")} alt="" className="h-10 w-10 rounded object-cover shrink-0" />
                 : <div className="h-10 w-10 rounded bg-fuchsia-50 flex items-center justify-center shrink-0"><Mail className="h-4 w-4 text-fuchsia-600" /></div>}
               <div className="flex-1 min-w-0">
                 <p className="text-sm font-medium truncate">{p.nombre}</p>
@@ -361,7 +361,7 @@ export default function MailsSeccion() {
                   <p className="font-medium">{vistaPrevia.asunto}</p>
                   {plantilla.promociones?.imagen_url && (
                     // eslint-disable-next-line @next/next/no-img-element
-                    <img src={plantilla.promociones.imagen_url} alt="" className="max-h-64 rounded-md" />
+                    <img src={plantilla.promociones.imagen_url.replace("{cliente}", "muestra")} alt="" className="max-h-64 rounded-md" />
                   )}
                   {plantilla.promociones?.imagen_url && <span className="inline-block rounded-md bg-fuchsia-700 px-4 py-1.5 text-xs font-semibold text-white">Reservar turno</span>}
                   <p className="whitespace-pre-wrap text-muted-foreground">{vistaPrevia.cuerpo}</p>

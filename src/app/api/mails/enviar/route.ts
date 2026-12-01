@@ -13,7 +13,7 @@ import { NextRequest, NextResponse } from 'next/server'
 import { createClient } from '@/lib/supabase/server'
 import { createAdminClient } from '@/lib/supabase/admin'
 import { isAdminUser } from '@/lib/constants'
-import { DIAS_SIN_REPETIR, LOTE, TOPE_DIARIO, armarMail, firmarBaja, transporterLote, esFrenoGmail } from '@/lib/mails'
+import { DIAS_SIN_REPETIR, LOTE, TOPE_DIARIO, armarMail, firmarBaja, transporterLote, esFrenoGmail, imagenDeClienta } from '@/lib/mails'
 
 export const dynamic = 'force-dynamic'
 export const maxDuration = 60
@@ -61,7 +61,7 @@ export async function POST(request: NextRequest) {
     if (restantes <= 0) { omitidos.push({ id, motivo: 'tope diario' }); continue }
 
     const urlBaja = `${appUrl}/api/mails/baja?t=${encodeURIComponent(firmarBaja(id))}`
-    const imagenUrl = (plantilla.promociones as unknown as { imagen_url: string | null } | null)?.imagen_url
+    const imagenUrl = imagenDeClienta((plantilla.promociones as unknown as { imagen_url: string | null } | null)?.imagen_url, id)
     const m = armarMail(plantilla.asunto, plantilla.cuerpo, c, urlBaja, { imagenUrl, urlReservar: `${appUrl}/reservar` })
     try {
       await transporter.sendMail({

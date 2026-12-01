@@ -67,6 +67,21 @@ export function verificarBaja(token: string | null | undefined): string | null {
   return id
 }
 
+/**
+ * Imagen distinta por clienta (ej. cupón con su nombre y código): si la URL del
+ * cartel de la promo tiene {cliente}, se reemplaza por un token secreto de la
+ * clienta. Las imágenes se generan y suben antes con ese mismo token
+ * (sha256 HMAC, así no se puede adivinar la de otra). En la vista previa de la
+ * pantalla se usa "muestra".
+ */
+export function tokenImagenClienta(clienteId: string): string {
+  return createHmac('sha256', clave()).update('imagen:' + clienteId).digest('hex').slice(0, 24)
+}
+export function imagenDeClienta(url: string | null | undefined, clienteId: string): string | null {
+  if (!url) return null
+  return url.includes('{cliente}') ? url.replace('{cliente}', tokenImagenClienta(clienteId)) : url
+}
+
 function escapeHtml(s: string): string {
   return String(s)
     .replace(/&/g, '&amp;')
