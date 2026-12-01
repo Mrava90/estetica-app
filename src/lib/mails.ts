@@ -115,7 +115,7 @@ export function armarMail(asunto: string, cuerpo: string, c: Clienta, urlBaja: s
   const imagen = extra.imagenUrl && /^https:\/\//.test(extra.imagenUrl)
     ? `<img src="${escapeHtml(extra.imagenUrl)}" alt="" style="display:block;width:100%;max-width:520px;border-radius:12px;margin:0 0 18px;">` : ''
   const boton = imagen && extra.urlReservar
-    ? `<p style="margin:20px 0;"><a href="${escapeHtml(extra.urlReservar)}" style="display:inline-block;padding:12px 28px;background:#a21caf;color:#fff;border-radius:8px;text-decoration:none;font-weight:600;">Reservar turno</a></p>` : ''
+    ? `<p style="margin:20px 0;"><a href="${escapeHtml(extra.urlReservar)}" style="display:inline-block;padding:18px 48px;background:#a21caf;color:#fff;border-radius:12px;text-decoration:none;font-weight:700;font-size:20px;">Reservar turno</a></p>` : ''
   const html = `
     <div style="font-family:sans-serif;max-width:520px;margin:0 auto;padding:24px;">
       <h2 style="color:#a21caf;margin:0 0 16px;">Ka Wirth Villa Ballester</h2>
