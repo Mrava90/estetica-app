@@ -25,6 +25,8 @@ export function consultaSenasPendientes(supabase: SupabaseClient) {
   return supabase.from('citas')
     .select('id, fecha_inicio, created_at, clientes(nombre, apellido, telefono), servicios(nombre), profesionales(nombre)')
     .neq('status', 'cancelada')
+    // Los turnos que entran por la sync de la planilla ya están atendidos y vienen sin clienta: no se pide seña
+    .neq('origen', 'sheets')
     .gte('fecha_inicio', SENA_DESDE)
     .lt('fecha_inicio', SENA_HASTA)
     .is('sena_monto', null)
